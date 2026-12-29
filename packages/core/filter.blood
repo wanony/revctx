@@ -1,0 +1,312 @@
+/// Pure deterministic path, revision, and blob safety filtering for `revctx.core`.
+namespace revctx.core
+
+/// Maximum allowed repository-relative path length in bytes.
+priv const MAX_PATH_BYTES: u64 = 1024u64
+
+/// Maximum allowed revision specifier length in bytes.
+priv const MAX_REVISION_BYTES: u64 = 256u64
+
+/// Number of leading bytes inspected for NUL bytes when detecting binary blobs.
+priv const BINARY_SNIFF_BYTES: u64 = 8192u64
+
+/// Maximum byte span allowed between a PEM begin marker and `PRIVATE KEY-----` on one line.
+priv const MAX_PEM_LABEL_GAP: u64 = 32u64
+
+/// Fail-closed policy rejection errors. Messages never echo raw paths, queries, or secrets.
+@derive(Copy, Eq, Show)
+pub enum PolicyError {
+    EmptyPath
+    PathTooLong
+    AbsolutePath
+    InvalidPathSegment
+    SensitivePath
+    BinaryPath
+    InvalidRevision
+    BlobTooLarge
+    BinaryBlob
+    SecretDetected
+    InvalidLineRange
+}
+
+/// Stable snake_case error code for `e`.
+pub fn PolicyError.code(e: PolicyError) -> str {
+    match e {
+        .EmptyPath => "empty_path",
+        .PathTooLong => "path_too_long",
+        .AbsolutePath => "absolute_path",
+        .InvalidPathSegment => "invalid_path_segment",
+        .SensitivePath => "sensitive_path",
+        .BinaryPath => "binary_path",
+        .InvalidRevision => "invalid_revision",
+        .BlobTooLarge => "blob_too_large",
+        .BinaryBlob => "binary_blob",
+        .SecretDetected => "secret_detected",
+        .InvalidLineRange => "invalid_line_range",
+    }
+}
+
+/// Sanitized human-readable message for `e` (never echoes caller input or secrets).
+pub fn PolicyError.message(e: PolicyError) -> str {
+    match e {
+        .EmptyPath => "path must not be empty",
+        .PathTooLong => "path exceeds maximum allowed length",
+        .AbsolutePath => "absolute or drive-qualified paths are not allowed",
+        .InvalidPathSegment => "path contains an invalid or disallowed segment",
+        .SensitivePath => "path denied by sensitive-file policy",
+        .BinaryPath => "path denied by binary-extension policy",
+        .InvalidRevision => "revision specifier is invalid or contains disallowed characters",
+        .BlobTooLarge => "blob exceeds maximum allowed size",
+        .BinaryBlob => "blob is binary or not valid UTF-8",
+        .SecretDetected => "blob rejected by secret-content policy",
+        .InvalidLineRange => "line range and excerpt limits must be valid positive values",
+    }
+}
+
+/// Returns whether `b` is an ASCII letter (`A-Z` or `a-z`).
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+/// Returns whether `b` is an uppercase ASCII letter or digit (`A-Z` or `0-9`).
+priv fn is_ascii_upper_alnum(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+/// Returns an ASCII-lowercased copy of `s` (non-ASCII bytes preserved verbatim).
+priv fn ascii_lower(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        let lo: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        out.push_byte(lo)
+        i += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Trims trailing ASCII spaces and dots so `.env.` or `.env ` cannot evade filename rules.
+priv fn trim_trailing_space_dot(seg: str) -> str {
+    let end: u64 = seg.len()
+    while end > 0u64 {
+        let b: u8 = seg.byte(end - 1u64)
+        if b == ' ' || b == '.' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    seg[0u64..end].clone()
+}
+
+/// Whether lowercased path segment `seg` matches a default-deny sensitive directory or file rule.
+priv fn is_sensitive_segment(raw_seg: str) -> bool {
+    let seg: str = trim_trailing_space_dot(raw_seg)
+    if seg == ".git" || seg == ".aws" || seg == ".ssh" || seg == ".gnupg" {
+        return true
+    }
+    if seg == ".env" || seg.starts_with(".env.") {
+        return true
+    }
+    if seg == ".npmrc" || seg == ".netrc" || seg == ".pypirc" {
+        return true
+    }
+    if seg.starts_with("id_rsa") || seg.starts_with("id_ed25519") {
+        return true
+    }
+    if seg.contains("secret") || seg.contains("credential") {
+        return true
+    }
+    if seg.ends_with(".pem")
+        || seg.ends_with(".key")
+        || seg.ends_with(".p12")
+        || seg.ends_with(".pfx")
+        || seg.ends_with(".jks")
+        || seg.ends_with(".kdbx")
+    {
+        return true
+    }
+    false
+}
+
+/// Whether lowercased filename `name` ends with a disallowed binary extension.
+priv fn is_binary_filename(name: str) -> bool {
+    name.ends_with(".png")
+        || name.ends_with(".jpg")
+        || name.ends_with(".jpeg")
+        || name.ends_with(".gif")
+        || name.ends_with(".webp")
+        || name.ends_with(".pdf")
+        || name.ends_with(".zip")
+        || name.ends_with(".gz")
+        || name.ends_with(".tar")
+        || name.ends_with(".wasm")
+        || name.ends_with(".o")
+        || name.ends_with(".a")
+        || name.ends_with(".so")
+        || name.ends_with(".dylib")
+        || name.ends_with(".exe")
+        || name.ends_with(".bin")
+        || name.ends_with(".class")
+        || name.ends_with(".jar")
+        || name.ends_with(".pack")
+        || name.ends_with(".idx")
+}
+
+/// Validates and filters a repository-relative path against traversal, control-character,
+/// sensitive-file, and binary-extension policies.
+pub fn validate_and_filter_path(raw: str) -> str fails { PolicyError } {
+    let n: u64 = raw.len()
+    if n == 0u64 { fail .EmptyPath }
+    if n > MAX_PATH_BYTES { fail .PathTooLong }
+
+    let first: u8 = raw.byte(0u64)
+    if first == '/' || first == '\\' { fail .AbsolutePath }
+    if n >= 2u64 && is_ascii_alpha(first) && raw.byte(1u64) == ':' {
+        fail .AbsolutePath
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == '\\' || b < 0x20u8 || b == 0x7Fu8 {
+            fail .InvalidPathSegment
+        }
+        i += 1u64
+    }
+
+    let seg_start: u64 = 0u64
+    let last_lower: str = ""
+    let pos: u64 = 0u64
+    while pos <= n {
+        if pos == n || raw.byte(pos) == '/' {
+            if pos == seg_start { fail .InvalidPathSegment }
+            let seg: str = raw[seg_start..pos].clone()
+            if seg == "." || seg == ".." { fail .InvalidPathSegment }
+            let lower: str = ascii_lower(seg)
+            if is_sensitive_segment(lower) { fail .SensitivePath }
+            last_lower = lower
+            seg_start = pos + 1u64
+        }
+        pos += 1u64
+    }
+
+    if is_binary_filename(last_lower) { fail .BinaryPath }
+    raw.clone()
+}
+
+/// Validates a Git revision specifier, rejecting empty/oversized specs, option prefixes (`-`),
+/// whitespace/control bytes, and `:` (which would bypass path policy via `<rev>:<path>`).
+pub fn validate_revision_spec(rev: str) -> str fails { PolicyError } {
+    let n: u64 = rev.len()
+    if n == 0u64 || n > MAX_REVISION_BYTES { fail .InvalidRevision }
+    if rev.byte(0u64) == '-' { fail .InvalidRevision }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = rev.byte(i)
+        if b <= 0x20u8 || b == 0x7Fu8 || b == ':' {
+            fail .InvalidRevision
+        }
+        i += 1u64
+    }
+    rev.clone()
+}
+
+/// Checks whether `text` contains a PEM private-key begin header without embedding a literal key
+/// header string in source.
+priv fn contains_private_key_header(text: str) -> bool {
+    let prefix: str = "-----BEGIN "
+    let suffix: str = "PRIVATE KEY-----"
+    let plen: u64 = prefix.len()
+    let slen: u64 = suffix.len()
+    let n: u64 = text.len()
+    let from: u64 = 0u64
+    while from < n {
+        let idx: u64 = text.find_from(prefix, from) catch { NotFound => return false }
+        let after: u64 = idx + plen
+        let max_span: u64 = MAX_PEM_LABEL_GAP + slen
+        let raw_end: u64 = if after > n || max_span > n - after { n } else { after + max_span }
+        let window_end: u64 = text.floor_char_boundary(raw_end)
+        if window_end > after {
+            let window: str = text[after..window_end].clone()
+            let s_idx_opt: Option<u64> = try { .Some(window.find_from(suffix, 0u64)?) } catch { NotFound => .None }
+            if s_idx_opt is .Some(rel_idx) {
+                if rel_idx <= MAX_PEM_LABEL_GAP {
+                    let has_nl: bool = false
+                    let k: u64 = 0u64
+                    while k < rel_idx {
+                        let b: u8 = window.byte(k)
+                        if b == '\n' || b == '\r' {
+                            has_nl = true
+                            break
+                        }
+                        k += 1u64
+                    }
+                    if !has_nl { return true }
+                }
+            }
+        }
+        from = after
+    }
+    false
+}
+
+/// Checks whether `text` contains an AWS-style access key prefix (`AKIA` + 16 uppercase alnum).
+priv fn contains_akia_key(text: str) -> bool {
+    let n: u64 = text.len()
+    if n < 20u64 { return false }
+    let i: u64 = 0u64
+    let limit: u64 = n - 20u64
+    while i <= limit {
+        if text.byte(i) == 'A'
+            && text.byte(i + 1u64) == 'K'
+            && text.byte(i + 2u64) == 'I'
+            && text.byte(i + 3u64) == 'A'
+        {
+            let ok: bool = true
+            let k: u64 = 4u64
+            while k < 20u64 {
+                if !is_ascii_upper_alnum(text.byte(i + k)) {
+                    ok = false
+                    break
+                }
+                k += 1u64
+            }
+            if ok { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Checks whether `text` contains any disallowed secret marker.
+priv fn contains_secret(text: str) -> bool {
+    if contains_private_key_header(text) { return true }
+    if contains_akia_key(text) { return true }
+    if text.contains("ghp_") { return true }
+    if text.contains("sk-") { return true }
+    if text.contains("CANARY_SECRET_") { return true }
+    false
+}
+
+/// Verifies blob size, absence of leading NUL bytes, UTF-8 validity, and secret-content policy.
+pub fn check_blob_text_safety(bytes: [u8], max_blob_bytes: u64) -> str fails { PolicyError } {
+    if bytes.len() > max_blob_bytes { fail .BlobTooLarge }
+
+    let sniff_end: u64 = if bytes.len() < BINARY_SNIFF_BYTES { bytes.len() } else { BINARY_SNIFF_BYTES }
+    let i: u64 = 0u64
+    while i < sniff_end {
+        if bytes[i] == 0u8 { fail .BinaryBlob }
+        i += 1u64
+    }
+
+    let text: str = try {
+        std.text.from_utf8_slice(bytes)?
+    } catch {
+        std.Malformed { .. } => fail .BinaryBlob,
+    }
+
+    if contains_secret(text) { fail .SecretDetected }
+    text
+}

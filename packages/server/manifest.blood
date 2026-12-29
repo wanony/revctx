@@ -1,0 +1,172 @@
+/// CLI configuration parsing, hard ceilings, and version banner for `revctx.server`.
+namespace revctx.server
+
+/// Default maximum excerpt bytes returned per tool call (16 KiB).
+pub const DEFAULT_MAX_BYTES: u64 = 16_384
+
+/// Hard ceiling for `--max-bytes` (64 KiB).
+pub const MAX_BYTES_CEILING: u64 = 65_536
+
+/// Default maximum line span returned per tool call.
+pub const DEFAULT_MAX_LINES: u64 = 200
+
+/// Hard ceiling for `--max-lines`.
+pub const MAX_LINES_CEILING: u64 = 400
+
+/// Default maximum inbound JSON-RPC frame size in bytes (256 KiB).
+pub const DEFAULT_MAX_FRAME_BYTES: u64 = 262_144
+
+/// Minimum allowed `--max-frame-bytes` (1 KiB).
+pub const MIN_FRAME_BYTES: u64 = 1_024
+
+/// Hard ceiling for `--max-frame-bytes` (1 MiB).
+pub const MAX_FRAME_BYTES_CEILING: u64 = 1_048_576
+
+/// Default maximum Git blob size decoded by `GitSnapshotStore` (1 MiB).
+pub const DEFAULT_MAX_BLOB_BYTES: u64 = 1_048_576
+
+/// Sanitized configuration parsing error (never echoes arbitrary host paths or raw input).
+@derive(Eq, Show)
+pub enum ConfigError {
+    UnknownFlag
+    MissingValue { flag: str }
+    InvalidValue { flag: str }
+    OutOfRange { flag: str }
+    MissingRepo
+    UnexpectedArg
+}
+
+/// Stable machine-readable code for `ConfigError`.
+pub fn ConfigError.code(err: ConfigError) -> str {
+    match err {
+        .UnknownFlag => "unknown_flag",
+        .MissingValue { .. } => "missing_value",
+        .InvalidValue { .. } => "invalid_value",
+        .OutOfRange { .. } => "out_of_range",
+        .MissingRepo => "missing_repo",
+        .UnexpectedArg => "unexpected_arg",
+    }
+}
+
+/// Sanitized human-readable message for `ConfigError` with no arbitrary user input.
+pub fn ConfigError.message(err: ConfigError) -> str {
+    match err {
+        .UnknownFlag => "unrecognized command-line flag",
+        .MissingValue { flag } => "missing value for $flag",
+        .InvalidValue { flag } => "invalid integer value for $flag",
+        .OutOfRange { flag } => "value out of allowed range for $flag",
+        .MissingRepo => "missing required --repo <dir> flag",
+        .UnexpectedArg => "unexpected positional argument",
+    }
+}
+
+/// Validated runtime configuration for `revctx.server`.
+@derive(Eq, Show)
+pub struct ServerConfig {
+    pub repo_root: str
+    pub max_bytes: u64
+    pub max_lines: u64
+    pub max_frame_bytes: u64
+    pub max_blob_bytes: u64
+    pub telemetry_stderr: bool
+    pub show_version: bool
+    pub show_help: bool
+}
+
+/// Returns the version and security boundary disclosure banner.
+pub fn version_banner() -> str {
+    "revctx 0.1.0 (blood 0.0.24 pre-alpha; read-only committed Git objects; no network/process; allow_ffi is not a security sandbox; crypto/TLS unaudited)"
+}
+
+/// Returns concise CLI usage text.
+pub fn help_text() -> str {
+    "Usage: revctx --repo <dir> [--max-bytes <n>] [--max-lines <n>] [--max-frame-bytes <n>] [--telemetry-stderr]\n       revctx --version\n       revctx --help\n\nBounds:\n  --max-bytes        default 16384, range 1..=65536\n  --max-lines        default 200, range 1..=400\n  --max-frame-bytes  default 262144, range 1024..=1048576\n"
+}
+
+priv fn parse_u64_flag(flag: str, raw: str) -> u64 fails { ConfigError } {
+    std.num.parse_u64(raw) catch {
+        _ => fail ConfigError.InvalidValue { flag: flag.clone() },
+    }
+}
+
+/// Parses CLI arguments (`std.os.args()`, where index `0` is the first user argument).
+pub fn parse_args(args: [str]) -> ServerConfig fails { ConfigError } {
+    let repo_root: str = ""
+    let max_bytes: u64 = DEFAULT_MAX_BYTES
+    let max_lines: u64 = DEFAULT_MAX_LINES
+    let max_frame_bytes: u64 = DEFAULT_MAX_FRAME_BYTES
+    let max_blob_bytes: u64 = DEFAULT_MAX_BLOB_BYTES
+    let telemetry_stderr = false
+    let show_version = false
+    let show_help = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--version" {
+            show_version = true
+            i += 1
+        } else if arg == "--help" || arg == "-h" {
+            show_help = true
+            i += 1
+        } else if arg == "--telemetry-stderr" {
+            telemetry_stderr = true
+            i += 1
+        } else if arg == "--repo" {
+            if i + 1 >= args.len() {
+                fail ConfigError.MissingValue { flag: "--repo" }
+            }
+            repo_root = args[i + 1].clone()
+            i += 2
+        } else if arg == "--max-bytes" {
+            if i + 1 >= args.len() {
+                fail ConfigError.MissingValue { flag: "--max-bytes" }
+            }
+            let val = parse_u64_flag("--max-bytes", args[i + 1])?
+            if val == 0 || val > MAX_BYTES_CEILING {
+                fail ConfigError.OutOfRange { flag: "--max-bytes" }
+            }
+            max_bytes = val
+            i += 2
+        } else if arg == "--max-lines" {
+            if i + 1 >= args.len() {
+                fail ConfigError.MissingValue { flag: "--max-lines" }
+            }
+            let val = parse_u64_flag("--max-lines", args[i + 1])?
+            if val == 0 || val > MAX_LINES_CEILING {
+                fail ConfigError.OutOfRange { flag: "--max-lines" }
+            }
+            max_lines = val
+            i += 2
+        } else if arg == "--max-frame-bytes" {
+            if i + 1 >= args.len() {
+                fail ConfigError.MissingValue { flag: "--max-frame-bytes" }
+            }
+            let val = parse_u64_flag("--max-frame-bytes", args[i + 1])?
+            if val < MIN_FRAME_BYTES || val > MAX_FRAME_BYTES_CEILING {
+                fail ConfigError.OutOfRange { flag: "--max-frame-bytes" }
+            }
+            max_frame_bytes = val
+            i += 2
+        } else if arg.starts_with("-") {
+            fail ConfigError.UnknownFlag
+        } else {
+            fail ConfigError.UnexpectedArg
+        }
+    }
+
+    if !show_version && !show_help && repo_root.is_empty() {
+        fail ConfigError.MissingRepo
+    }
+
+    ServerConfig {
+        repo_root,
+        max_bytes,
+        max_lines,
+        max_frame_bytes,
+        max_blob_bytes,
+        telemetry_stderr,
+        show_version,
+        show_help,
+    }
+}

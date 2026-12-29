@@ -1,0 +1,6 @@
+/// Root module for `revctx.metrics` (`caps: []`).
+namespace revctx.metrics
+
+pub fn metrics_version() -> str {
+    "0.1.0"
+}

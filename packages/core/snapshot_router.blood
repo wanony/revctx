@@ -1,0 +1,143 @@
+/// Deterministic commit-scoped snapshot cache and cancellation router (`caps: []`).
+namespace revctx.core
+
+/// Maximum number of retained cancelled-request markers before FIFO eviction.
+priv const MAX_CANCELLED_MARKERS: u64 = 1024u64
+
+/// Errors raised when completing publication of a routed snapshot request.
+@derive(Copy, Eq, Show)
+pub enum RouterError {
+    PublishCancelled
+    UnknownRequest
+}
+
+/// Pure, deterministic router using `std.BTreeMap` (HashDoS-safe, `caps: []`).
+/// Cache entries are keyed strictly by `(full_hex_commit_oid, NUL, canonical_path)`.
+pub struct SnapshotRouter {
+    priv max_entries: u64
+    priv cache: std.BTreeMap<str, str>
+    priv cache_order: std.VecDeque<str>
+    priv requests: std.BTreeMap<str, bool>
+    priv cancelled_order: std.VecDeque<str>
+}
+
+/// Returns whether `oid` is a full lowercase hex SHA-1 (40) or SHA-256 (64) digest.
+priv fn is_full_hex_oid(oid: str) -> bool {
+    let n: u64 = oid.len()
+    if n != 40u64 && n != 64u64 { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = oid.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Builds the injective composite cache key `"<commit_oid>\0<canonical_path>"`.
+/// Returns `.None` if `canonical_path` cannot be re-encoded as valid UTF-8.
+priv fn make_cache_key(resolved_commit_oid: str, canonical_path: str) -> Option<str> {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
+        resolved_commit_oid.len() + 1u64 + canonical_path.len()
+    )
+    buf.push_str(resolved_commit_oid)
+    buf.push_byte(0u8)
+    buf.push_str(canonical_path)
+    try {
+        .Some(buf.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Drops the oldest retained cancelled markers once `cancelled_order` exceeds `MAX_CANCELLED_MARKERS`.
+priv fn evict_old_cancelled(mut r: SnapshotRouter) {
+    while r.cancelled_order.len() > MAX_CANCELLED_MARKERS {
+        let .Some(old_id) = r.cancelled_order.pop_front() else { break }
+        if r.requests.get_cloned(old_id) is .Some(true) {
+            let _ = r.requests.remove(old_id)
+        }
+    }
+}
+
+/// Creates a new `SnapshotRouter` retaining at most `max_entries` cached commit/path bindings.
+pub fn SnapshotRouter.new(max_entries: u64) -> SnapshotRouter {
+    SnapshotRouter {
+        max_entries: max_entries,
+        cache: std.BTreeMap.new(),
+        cache_order: std.VecDeque.new(),
+        requests: std.BTreeMap.new(),
+        cancelled_order: std.VecDeque.new(),
+    }
+}
+
+/// Registers an in-flight request ID in the pending state.
+pub fn SnapshotRouter.begin(mut r: SnapshotRouter, req_id: str) {
+    r.requests.insert(req_id.clone(), false)
+}
+
+/// Marks a pending request cancelled. Returns `false` if `req_id` is unknown.
+pub fn SnapshotRouter.cancel(mut r: SnapshotRouter, req_id: str) -> bool {
+    match r.requests.get_cloned(req_id) {
+        .Some(false) => {
+            r.requests.insert(req_id.clone(), true)
+            r.cancelled_order.push_back(req_id.clone())
+            evict_old_cancelled(mut r)
+            true
+        },
+        .Some(true) => true,
+        .None => false,
+    }
+}
+
+/// Returns whether `req_id` is currently marked cancelled.
+pub fn SnapshotRouter.is_cancelled(r: SnapshotRouter, req_id: str) -> bool {
+    r.requests.get_cloned(req_id) is .Some(true)
+}
+
+/// Finalizes publication for `req_id`, failing if unknown or cancelled.
+pub fn SnapshotRouter.finish_publish(mut r: SnapshotRouter, req_id: str) fails { RouterError } {
+    match r.requests.get_cloned(req_id) {
+        .Some(true) => fail .PublishCancelled,
+        .Some(false) => {
+            let _ = r.requests.remove(req_id)
+        },
+        .None => fail .UnknownRequest,
+    }
+}
+
+/// Looks up a cached `blob_oid` for `(resolved_commit_oid, canonical_path)`.
+/// Refuses non-full or uppercase hex OIDs.
+pub fn SnapshotRouter.lookup_cached(
+    r: SnapshotRouter,
+    resolved_commit_oid: str,
+    canonical_path: str,
+) -> Option<str> {
+    if !is_full_hex_oid(resolved_commit_oid) { return .None }
+    let .Some(key) = make_cache_key(resolved_commit_oid, canonical_path) else { return .None }
+    r.cache.get_cloned(key)
+}
+
+/// Stores a cached `blob_oid` for `(resolved_commit_oid, canonical_path)` with FIFO eviction.
+/// Refuses non-full or uppercase hex OIDs.
+pub fn SnapshotRouter.store_cached(
+    mut r: SnapshotRouter,
+    resolved_commit_oid: str,
+    canonical_path: str,
+    blob_oid: str,
+) {
+    if r.max_entries == 0u64 { return }
+    if !is_full_hex_oid(resolved_commit_oid) { return }
+    let .Some(key) = make_cache_key(resolved_commit_oid, canonical_path) else { return }
+    if r.cache.contains(key) {
+        r.cache.insert(key, blob_oid.clone())
+        return
+    }
+    while r.cache.len() >= r.max_entries {
+        let .Some(evicted) = r.cache_order.pop_front() else { break }
+        let _ = r.cache.remove(evicted)
+    }
+    r.cache_order.push_back(key.clone())
+    r.cache.insert(key, blob_oid.clone())
+}

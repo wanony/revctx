@@ -1,0 +1,183 @@
+/// Pure allowlisted structured telemetry event encoder (`caps: []`).
+///
+/// Structurally incapable of emitting queries, source excerpts, file paths, repository roots,
+/// or raw error strings. All string identifiers are constrained to `[a-zA-Z0-9_-]` (max 64 bytes).
+namespace revctx.metrics
+
+/// Current schema version tag emitted in every telemetry event.
+pub const TELEMETRY_SCHEMA_VERSION: str = "revctx.telemetry.v1"
+
+/// Maximum byte length retained for sanitized `request_id` and `error_kind` fields.
+pub const MAX_LABEL_BYTES: u64 = 64
+
+/// Fixed fallback trace ID high word used if all-zero trace ID words are supplied.
+priv const FALLBACK_TRACE_LO: u64 = 1
+
+/// Fixed fallback span ID used if a zero span ID is supplied.
+priv const FALLBACK_SPAN_ID: u64 = 1
+
+/// Allowlisted MCP tool identifier.
+@derive(Copy, Eq, Show)
+pub enum ToolName {
+    ReadPinnedExcerpt
+    SearchPinnedContext
+    Unknown
+}
+
+/// Wire string for a `ToolName`.
+pub fn ToolName.to_wire(t: ToolName) -> str {
+    match t {
+        .ReadPinnedExcerpt => "read_pinned_excerpt",
+        .SearchPinnedContext => "search_pinned_context",
+        .Unknown => "unknown",
+    }
+}
+
+/// Allowlisted outcome status for a telemetry event.
+@derive(Copy, Eq, Show)
+pub enum EventStatus {
+    Ok
+    Error
+    Cancelled
+}
+
+/// Wire string for an `EventStatus`.
+pub fn EventStatus.to_wire(s: EventStatus) -> str {
+    match s {
+        .Ok => "ok",
+        .Error => "error",
+        .Cancelled => "cancelled",
+    }
+}
+
+/// Structured telemetry input event with caller-injected span, latency, and allowlisted fields.
+@derive(Eq, Show)
+pub struct TelemetryEvent {
+    pub span: std.log.SpanContext
+    pub request_id: str
+    pub tool: ToolName
+    pub status: EventStatus
+    pub latency_ms: u64
+    pub bytes_out: u64
+    pub candidates: u64
+    pub results: u64
+    pub truncated: bool
+    pub cache_hit: bool
+    pub error_kind: str
+}
+
+/// Wire-encoded allowlisted telemetry event (exactly 12 fields).
+@derive(Eq, Show, std.Json)
+pub struct WireTelemetryEvent {
+    pub schema_version: str
+    pub traceparent: str
+    pub request_id: str
+    pub tool: str
+    pub status: str
+    pub latency_ms: u64
+    pub bytes_out: u64
+    pub candidates: u64
+    pub results: u64
+    pub truncated: bool
+    pub cache_hit: bool
+    pub error_kind: str
+}
+
+priv fn fallback_trace_id() -> std.log.TraceId {
+    loop {
+        if std.log.TraceId.from_u64s(0, FALLBACK_TRACE_LO) is .Some(fb) {
+            return fb
+        }
+    }
+}
+
+priv fn fallback_span_id() -> std.log.SpanId {
+    loop {
+        if std.log.SpanId.from_u64(FALLBACK_SPAN_ID) is .Some(fb) {
+            return fb
+        }
+    }
+}
+
+/// Constructs a valid non-zero W3C `SpanContext`, falling back to non-zero IDs when 0 is passed.
+pub fn make_span(trace_hi: u64, trace_lo: u64, span_id: u64, sampled: bool) -> std.log.SpanContext {
+    let tid = match std.log.TraceId.from_u64s(trace_hi, trace_lo) {
+        .Some(v) => v,
+        .None => fallback_trace_id(),
+    }
+    let sid = match std.log.SpanId.from_u64(span_id) {
+        .Some(v) => v,
+        .None => fallback_span_id(),
+    }
+    let flags: u8 = if sampled { 1u8 } else { 0u8 }
+    std.log.SpanContext { trace_id: tid, span_id: sid, flags, is_remote: false }
+}
+
+priv fn is_allowed_label_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+}
+
+/// Filters `raw` to allowlisted ASCII `[a-zA-Z0-9_-]` bytes and caps length at `MAX_LABEL_BYTES`.
+pub fn sanitize_label(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(raw.len(), MAX_LABEL_BYTES))
+    let n = raw.len()
+    for i in 0..n {
+        if out.len() >= MAX_LABEL_BYTES {
+            break
+        }
+        let b = raw.byte(i)
+        if is_allowed_label_byte(b) {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Ensures no `\r` or `\n` bytes exist in an encoded JSONL line.
+priv fn strip_newlines(move raw: str) -> str {
+    if !raw.contains("\r") && !raw.contains("\n") {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != '\r' && b != '\n' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Converts a `TelemetryEvent` into the allowlisted `WireTelemetryEvent`.
+pub fn to_wire_event(event: TelemetryEvent) -> WireTelemetryEvent {
+    let safe_span = make_span(
+        event.span.trace_id.hi(),
+        event.span.trace_id.lo(),
+        event.span.span_id.as_u64(),
+        event.span.is_sampled(),
+    )
+    WireTelemetryEvent {
+        schema_version: TELEMETRY_SCHEMA_VERSION,
+        traceparent: safe_span.to_traceparent(),
+        request_id: sanitize_label(event.request_id),
+        tool: event.tool.to_wire(),
+        status: event.status.to_wire(),
+        latency_ms: event.latency_ms,
+        bytes_out: event.bytes_out,
+        candidates: event.candidates,
+        results: event.results,
+        truncated: event.truncated,
+        cache_hit: event.cache_hit,
+        error_kind: sanitize_label(event.error_kind),
+    }
+}
+
+/// Encodes a `TelemetryEvent` as compact single-line JSON with no `\r` or `\n`.
+pub fn encode_event_jsonl(event: TelemetryEvent) -> str {
+    let wire = to_wire_event(event)
+    strip_newlines(move std.json.encode<WireTelemetryEvent>(wire))
+}

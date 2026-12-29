@@ -1,0 +1,101 @@
+/// Unit tests for `packages/core/excerpt.blood`.
+namespace revctx.core
+
+priv fn expect_excerpt_err(text: str, s: u64, e: u64, mb: u64, ml: u64) -> Option<PolicyError> {
+    try {
+        let _ = extract_line_excerpt(text, s, e, mb, ml)?
+        .None
+    } catch {
+        err => .Some(err),
+    }
+}
+
+test "excerpt: invalid ranges and limits fail closed" {
+    assert expect_excerpt_err("abc", 0u64, 1u64, 10u64, 10u64) == .Some(PolicyError.InvalidLineRange)
+    assert expect_excerpt_err("abc", 3u64, 2u64, 10u64, 10u64) == .Some(PolicyError.InvalidLineRange)
+    assert expect_excerpt_err("abc", 1u64, 1u64, 0u64, 10u64) == .Some(PolicyError.InvalidLineRange)
+    assert expect_excerpt_err("abc", 1u64, 1u64, 10u64, 0u64) == .Some(PolicyError.InvalidLineRange)
+}
+
+test "excerpt: empty file and start past EOF" {
+    let empty: ExcerptSlice = extract_line_excerpt("", 1u64, 5u64, 64u64, 10u64)?
+    assert empty.total_lines == 0u64
+    assert empty.end_line == 0u64
+    assert empty.excerpt == ""
+    assert empty.byte_len == 0u64
+    assert !empty.truncated
+    assert empty.hint == "empty_file"
+
+    let past: ExcerptSlice = extract_line_excerpt("a\nb\n", 3u64, 10u64, 64u64, 10u64)?
+    assert past.total_lines == 2u64
+    assert past.end_line == 2u64
+    assert past.excerpt == ""
+    assert past.byte_len == 0u64
+    assert !past.truncated
+    assert past.hint == "start_line_past_eof"
+}
+
+test "excerpt: full slice preserves trailing newline and CRLF verbatim" {
+    let lf: str = "alpha\nbeta\n"
+    let sl: ExcerptSlice = extract_line_excerpt(lf, 1u64, 10u64, 100u64, 10u64)?
+    assert sl.start_line == 1u64
+    assert sl.end_line == 2u64
+    assert sl.total_lines == 2u64
+    assert sl.excerpt == lf
+    assert sl.byte_len == lf.len()
+    assert !sl.truncated
+
+    let crlf: str = "one\r\ntwo\r\n"
+    let sc: ExcerptSlice = extract_line_excerpt(crlf, 1u64, 2u64, 100u64, 10u64)?
+    assert sc.total_lines == 2u64
+    assert sc.excerpt == crlf
+    assert sc.byte_len == crlf.len()
+
+    let no_nl: str = "first\nsecond"
+    let sn: ExcerptSlice = extract_line_excerpt(no_nl, 2u64, 2u64, 100u64, 10u64)?
+    assert sn.total_lines == 2u64
+    assert sn.excerpt == "second"
+    assert sn.byte_len == 6u64
+}
+
+test "excerpt: max_lines truncation sets flag, hint, and effective end_line" {
+    let text: str = "l1\nl2\nl3\nl4\n"
+    let sl: ExcerptSlice = extract_line_excerpt(text, 1u64, 4u64, 100u64, 2u64)?
+    assert sl.start_line == 1u64
+    assert sl.end_line == 2u64
+    assert sl.total_lines == 4u64
+    assert sl.excerpt == "l1\nl2\n"
+    assert sl.byte_len == 6u64
+    assert sl.truncated
+    assert sl.hint == "truncated_max_lines"
+}
+
+test "excerpt: max_bytes truncation never splits UTF-8 and updates end_line" {
+    // Each emoji is 4 bytes in UTF-8.
+    let text: str = "a\néé\nb\n"
+    // "a\n" = 2 bytes, "é" = 2 bytes each (total "a\néé\n" = 7 bytes).
+    // Capping at 5 bytes keeps "a\né" (4 bytes) and stops before the second "é".
+    let sl: ExcerptSlice = extract_line_excerpt(text, 1u64, 3u64, 5u64, 10u64)?
+    assert sl.excerpt == "a\né"
+    assert sl.byte_len == 4u64
+    assert sl.byte_len <= 5u64
+    assert sl.end_line == 2u64
+    assert sl.truncated
+    assert sl.hint == "truncated_max_bytes"
+
+    // Capping at 2 bytes keeps only line 1 ("a\n").
+    let s1: ExcerptSlice = extract_line_excerpt(text, 1u64, 3u64, 2u64, 10u64)?
+    assert s1.excerpt == "a\n"
+    assert s1.byte_len == 2u64
+    assert s1.end_line == 1u64
+    assert s1.truncated
+    assert s1.hint == "truncated_max_bytes"
+
+    // Capping below first multi-byte char returns empty valid UTF-8 excerpt.
+    let multi: ExcerptSlice = extract_line_excerpt("éé", 1u64, 1u64, 1u64, 10u64)?
+    assert multi.excerpt == ""
+    assert multi.byte_len == 0u64
+    assert multi.end_line == 0u64
+    assert multi.truncated
+    assert multi.hint == "truncated_max_bytes"
+}

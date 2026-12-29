@@ -1,0 +1,512 @@
+/// Entry point and MCP stdio request loop for `revctx.server`.
+namespace revctx.server
+
+/// Maximum number of cached `(resolved_oid, canonical_path) -> blob_oid` entries in `SnapshotRouter`.
+priv const ROUTER_CACHE_CAP: u64 = 256
+
+/// Default maximum number of items returned by `search_pinned_context`.
+priv const DEFAULT_SEARCH_MAX_RESULTS: u64 = 10
+
+/// Hard ceiling for `search_pinned_context` `max_results`.
+priv const MAX_SEARCH_RESULTS_CEILING: u64 = 20
+
+/// Input schema for `read_pinned_excerpt`.
+priv const READ_EXCERPT_INPUT_SCHEMA: str = r#"{"type":"object","properties":{"revision":{"type":"string"},"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"max_bytes":{"type":"integer","minimum":1}},"required":["revision","path"],"additionalProperties":false}"#
+
+/// Output schema matching `revctx.gitstore.PinnedExcerpt`.
+priv const READ_EXCERPT_OUTPUT_SCHEMA: str = r#"{"type":"object","properties":{"resolved_oid":{"type":"string"},"blob_oid":{"type":"string"},"path":{"type":"string"},"start_line":{"type":"integer","minimum":0},"end_line":{"type":"integer","minimum":0},"total_lines":{"type":"integer","minimum":0},"excerpt":{"type":"string"},"byte_len":{"type":"integer","minimum":0},"truncated":{"type":"boolean"},"source":{"type":"string"},"worktree_status":{"type":"string"},"hint":{"type":"string"}},"required":["resolved_oid","blob_oid","path","start_line","end_line","total_lines","excerpt","byte_len","truncated","source","worktree_status","hint"],"additionalProperties":false}"#
+
+/// Input schema for `search_pinned_context`.
+priv const SEARCH_CONTEXT_INPUT_SCHEMA: str = r#"{"type":"object","properties":{"revision":{"type":"string"},"query":{"type":"string"},"max_bytes":{"type":"integer","minimum":1},"max_results":{"type":"integer","minimum":1,"maximum":20}},"required":["revision","query"],"additionalProperties":false}"#
+
+/// Output schema matching `revctx.gitstore.PinnedSearchResult`.
+priv const SEARCH_CONTEXT_OUTPUT_SCHEMA: str = r#"{"type":"object","properties":{"resolved_oid":{"type":"string"},"query_terms":{"type":"array","items":{"type":"string"}},"items":{"type":"array","items":{"type":"object","properties":{"path":{"type":"string"},"blob_oid":{"type":"string"},"start_line":{"type":"integer","minimum":0},"end_line":{"type":"integer","minimum":0},"score":{"type":"integer"},"excerpt":{"type":"string"},"byte_len":{"type":"integer","minimum":0},"truncated":{"type":"boolean"}},"required":["path","blob_oid","start_line","end_line","score","excerpt","byte_len","truncated"],"additionalProperties":false}},"used_bytes":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":0},"total_candidates":{"type":"integer","minimum":0},"files_scanned":{"type":"integer","minimum":0},"files_skipped_policy":{"type":"integer","minimum":0},"truncated":{"type":"boolean"},"source":{"type":"string"},"worktree_status":{"type":"string"},"hint":{"type":"string"}},"required":["resolved_oid","query_terms","items","used_bytes","max_bytes","total_candidates","files_scanned","files_skipped_policy","truncated","source","worktree_status","hint"],"additionalProperties":false}"#
+
+/// Decoded arguments for the `read_pinned_excerpt` MCP tool.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct ReadExcerptArgs {
+    pub revision: str
+    pub path: str
+    pub start_line: Option<u64> = .None
+    pub end_line: Option<u64> = .None
+    pub max_bytes: Option<u64> = .None
+}
+
+/// Decoded arguments for the `search_pinned_context` MCP tool.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+pub struct SearchContextArgs {
+    pub revision: str
+    pub query: str
+    pub max_bytes: Option<u64> = .None
+    pub max_results: Option<u64> = .None
+}
+
+priv struct ToolOutcome {
+    priv result: mcp.Tool.Result
+    priv status: revctx.metrics.EventStatus
+    priv bytes_out: u64
+    priv candidates: u64
+    priv results: u64
+    priv truncated: bool
+    priv cache_hit: bool
+    priv error_kind: str
+}
+
+priv fn error_outcome(move code: str, move message: str) -> ToolOutcome {
+    let text = "${code}: ${message}"
+    ToolOutcome {
+        result: mcp.Tool.Result.error(move text),
+        status: .Error,
+        bytes_out: 0,
+        candidates: 0,
+        results: 0,
+        truncated: false,
+        cache_hit: false,
+        error_kind: code,
+    }
+}
+
+priv fn elapsed_ms(start_ns: u64, end_ns: u64) -> u64 {
+    if end_ns >= start_ns {
+        (end_ns - start_ns) / 1_000_000
+    } else {
+        0
+    }
+}
+
+priv fn emit_telemetry(
+    enabled: bool,
+    trace_hi: u64,
+    trace_lo: u64,
+    span_id: u64,
+    request_id: str,
+    tool: revctx.metrics.ToolName,
+    status: revctx.metrics.EventStatus,
+    latency_ms: u64,
+    bytes_out: u64,
+    candidates: u64,
+    results: u64,
+    truncated: bool,
+    cache_hit: bool,
+    error_kind: str,
+) needs { std.sys.Stdio } {
+    if !enabled {
+        return
+    }
+    let span = revctx.metrics.make_span(trace_hi, trace_lo, span_id, true)
+    let ev = revctx.metrics.TelemetryEvent {
+        span,
+        request_id: request_id.clone(),
+        tool,
+        status,
+        latency_ms,
+        bytes_out,
+        candidates,
+        results,
+        truncated,
+        cache_hit,
+        error_kind: error_kind.clone(),
+    }
+    let line = revctx.metrics.encode_event_jsonl(ev)
+    std.sys.Stdio.eprintln(line)
+}
+
+priv fn handle_read_pinned_excerpt(
+    call: mcp.Tool.Call,
+    mut store: revctx.gitstore.GitSnapshotStore,
+    mut router: revctx.core.SnapshotRouter,
+    cfg: ServerConfig,
+) -> ToolOutcome needs { std.sys.Fs } {
+    let args = match try call.decode<ReadExcerptArgs>() {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            return error_outcome(
+                "invalid_arguments",
+                "expected object with revision, path, and optional positive start_line/end_line/max_bytes",
+            )
+        }
+    }
+
+    let start_line: u64 = match args.start_line {
+        .Some(v) => {
+            if v == 0 {
+                return error_outcome("invalid_arguments", "start_line must be >= 1")
+            }
+            v
+        }
+        .None => 1,
+    }
+
+    let default_end: u64 = if cfg.max_lines > 0 && start_line <= std.u64.MAX - (cfg.max_lines - 1) {
+        start_line + (cfg.max_lines - 1)
+    } else {
+        std.u64.MAX
+    }
+
+    let end_line: u64 = match args.end_line {
+        .Some(v) => {
+            if v == 0 || v < start_line {
+                return error_outcome("invalid_arguments", "end_line must be >= start_line")
+            }
+            v
+        }
+        .None => default_end,
+    }
+
+    let max_bytes: u64 = match args.max_bytes {
+        .Some(v) => {
+            if v == 0 {
+                return error_outcome("invalid_arguments", "max_bytes must be >= 1")
+            }
+            std.num.min<u64>(v, cfg.max_bytes)
+        }
+        .None => cfg.max_bytes,
+    }
+
+    let excerpt = match try store.read_pinned_excerpt(
+        args.revision,
+        args.path,
+        start_line,
+        end_line,
+        max_bytes,
+        cfg.max_lines,
+    ) {
+        .Ok(ex) => ex,
+        .Err(err) => return error_outcome(err.code(), err.message()),
+    }
+
+    let cache_hit = match router.lookup_cached(excerpt.resolved_oid, excerpt.path) {
+        .Some(cached_blob) => cached_blob == excerpt.blob_oid,
+        .None => false,
+    }
+    if !cache_hit {
+        router.store_cached(excerpt.resolved_oid, excerpt.path, excerpt.blob_oid)
+    }
+
+    let bytes_out = excerpt.byte_len
+    let truncated = excerpt.truncated
+    let result = match try mcp.Tool.Result.structured<revctx.gitstore.PinnedExcerpt>(excerpt) {
+        .Ok(res) => res,
+        .Err(_) => return error_outcome("encode_error", "failed to encode structured excerpt"),
+    }
+
+    ToolOutcome {
+        result,
+        status: .Ok,
+        bytes_out,
+        candidates: 1,
+        results: 1,
+        truncated,
+        cache_hit,
+        error_kind: "",
+    }
+}
+
+priv fn handle_search_pinned_context(
+    call: mcp.Tool.Call,
+    mut store: revctx.gitstore.GitSnapshotStore,
+    cfg: ServerConfig,
+) -> ToolOutcome needs { std.sys.Fs } {
+    let args = match try call.decode<SearchContextArgs>() {
+        .Ok(parsed) => parsed,
+        .Err(_) => {
+            return error_outcome(
+                "invalid_arguments",
+                "expected object with revision, query, and optional positive max_bytes/max_results",
+            )
+        }
+    }
+
+    let max_bytes: u64 = match args.max_bytes {
+        .Some(v) => {
+            if v == 0 {
+                return error_outcome("invalid_arguments", "max_bytes must be >= 1")
+            }
+            std.num.min<u64>(v, cfg.max_bytes)
+        }
+        .None => cfg.max_bytes,
+    }
+
+    let max_results: u64 = match args.max_results {
+        .Some(v) => {
+            if v == 0 {
+                return error_outcome("invalid_arguments", "max_results must be >= 1")
+            }
+            std.num.min<u64>(v, MAX_SEARCH_RESULTS_CEILING)
+        }
+        .None => DEFAULT_SEARCH_MAX_RESULTS,
+    }
+
+    let res = match try store.search_pinned_context(
+        args.revision,
+        args.query,
+        max_bytes,
+        max_results,
+        revctx.gitstore.ScanLimits.default(),
+    ) {
+        .Ok(r) => r,
+        .Err(err) => return error_outcome(err.code(), err.message()),
+    }
+
+    let bytes_out = res.used_bytes
+    let candidates = res.total_candidates
+    let results = res.items.len()
+    let truncated = res.truncated
+    let result = match try mcp.Tool.Result.structured<revctx.gitstore.PinnedSearchResult>(res) {
+        .Ok(r) => r,
+        .Err(_) => return error_outcome("encode_error", "failed to encode structured search result"),
+    }
+
+    ToolOutcome {
+        result,
+        status: .Ok,
+        bytes_out,
+        candidates,
+        results,
+        truncated,
+        cache_hit: false,
+        error_kind: "",
+    }
+}
+
+priv fn build_catalog() -> mcp.Catalog fails { mcp.Error } {
+    let read_input = mcp.Schema.parse(READ_EXCERPT_INPUT_SCHEMA)?
+    let read_output = mcp.Schema.parse(READ_EXCERPT_OUTPUT_SCHEMA)?
+    let read_tool = mcp.Tool.new(
+        "read_pinned_excerpt",
+        "Read a bounded, revision-pinned UTF-8 excerpt from committed Git objects only.",
+        move read_input,
+    )
+        .with_output_schema(move read_output)
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        })
+
+    let search_input = mcp.Schema.parse(SEARCH_CONTEXT_INPUT_SCHEMA)?
+    let search_output = mcp.Schema.parse(SEARCH_CONTEXT_OUTPUT_SCHEMA)?
+    let search_tool = mcp.Tool.new(
+        "search_pinned_context",
+        "Search committed Git objects at a pinned revision and return bounded, deterministically ranked excerpts.",
+        move search_input,
+    )
+        .with_output_schema(move search_output)
+        .with_annotations(mcp.Tool.Annotations {
+            read_only_hint: .Some(true),
+            destructive_hint: .Some(false),
+            idempotent_hint: .Some(true),
+            open_world_hint: .Some(false),
+        })
+
+    mcp.Catalog.new(tools: [move read_tool, move search_tool])?
+}
+
+priv fn write_stdout_line(text: str) -> bool needs { std.sys.Stdio } {
+    let line = "${text}\n"
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(line)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .BrokenPipe) {
+                std.sys.Stdio.eprintln("revctx: io_error: failed writing stdout")
+                return false
+            }
+            true
+        }
+    }
+}
+
+priv fn run_server(cfg: ServerConfig) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock }
+{
+    let store = match try revctx.gitstore.GitSnapshotStore.open(cfg.repo_root, cfg.max_blob_bytes) {
+        .Ok(s) => s,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("revctx: ${err.code()}: ${err.message()}")
+            return 1
+        }
+    }
+
+    let catalog = match try build_catalog() {
+        .Ok(c) => c,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("revctx: catalog_error: failed to build tool catalog")
+            return 1
+        }
+    }
+
+    let session_cfg = mcp.Session.Config {
+        server: mcp.Implementation { name: "revctx", version: "0.1.0" },
+        max_message_bytes: cfg.max_frame_bytes,
+        cache: mcp.CachePolicy { ttl: .None, scope: .Private },
+    }
+
+    let session = match try mcp.Session.new(move session_cfg, move catalog) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("revctx: session_error: failed to initialize MCP session")
+            return 1
+        }
+    }
+
+    let runner = mcp.stdio.Runner.new()
+    let router = revctx.core.SnapshotRouter.new(ROUTER_CACHE_CAP)
+    let trace_hi: u64 = 0x7265766374783031
+    let trace_lo: u64 = std.sys.Clock.now()
+    let span_seq: u64 = 1
+
+    loop {
+        let next_event = match try runner.next(mut session) {
+            .Ok(ev) => ev,
+            .Err(_) => {
+                std.sys.Stdio.eprintln("revctx: transport_error: stdio framing failure")
+                return 1
+            }
+        }
+        let .Some(event) = move next_event else {
+            break
+        }
+        match move event {
+            .CallTool { call } => {
+                let req_key = std.text.show(call.id)
+                let call_id = call.id
+                let tool_name = call.name.clone()
+                let span_id = span_seq
+                span_seq += 1
+                router.begin(req_key)
+
+                let start_ns = std.sys.Clock.now()
+                let (tool_kind, outcome) = if tool_name == "read_pinned_excerpt" {
+                    (
+                        revctx.metrics.ToolName.ReadPinnedExcerpt,
+                        handle_read_pinned_excerpt(call, mut store, mut router, cfg),
+                    )
+                } else if tool_name == "search_pinned_context" {
+                    (
+                        revctx.metrics.ToolName.SearchPinnedContext,
+                        handle_search_pinned_context(call, mut store, cfg),
+                    )
+                } else {
+                    (
+                        revctx.metrics.ToolName.Unknown,
+                        error_outcome("unknown_tool", "requested tool is not registered"),
+                    )
+                }
+                let end_ns = std.sys.Clock.now()
+                let lat_ms = elapsed_ms(start_ns, end_ns)
+
+                let ToolOutcome {
+                    result: tool_result,
+                    status: final_status,
+                    bytes_out: final_bytes,
+                    candidates: final_candidates,
+                    results: final_results,
+                    truncated: final_truncated,
+                    cache_hit: final_cache_hit,
+                    error_kind: final_error,
+                } = move outcome
+
+                if router.is_cancelled(req_key) {
+                    final_status = .Cancelled
+                    final_error = "cancelled"
+                    final_bytes = 0
+                    final_results = 0
+                    final_truncated = false
+                } else {
+                    match try router.finish_publish(req_key) {
+                        .Ok(_) => {
+                            let reply_status = session.reply_tool(call_id, move tool_result)
+                            if reply_status is .Cancelled {
+                                final_status = .Cancelled
+                                final_error = "cancelled"
+                                final_bytes = 0
+                                final_results = 0
+                                final_truncated = false
+                            } else if reply_status is .Unknown {
+                                final_status = .Error
+                                final_error = "unknown_request"
+                                final_bytes = 0
+                                final_results = 0
+                                final_truncated = false
+                            }
+                        }
+                        .Err(revctx.core.RouterError.PublishCancelled) => {
+                            final_status = .Cancelled
+                            final_error = "cancelled"
+                            final_bytes = 0
+                            final_results = 0
+                            final_truncated = false
+                        }
+                        .Err(revctx.core.RouterError.UnknownRequest) => {
+                            final_status = .Error
+                            final_error = "unknown_request"
+                            final_bytes = 0
+                            final_results = 0
+                            final_truncated = false
+                        }
+                    }
+                }
+
+                emit_telemetry(
+                    cfg.telemetry_stderr,
+                    trace_hi,
+                    trace_lo,
+                    span_id,
+                    req_key,
+                    tool_kind,
+                    final_status,
+                    lat_ms,
+                    final_bytes,
+                    final_candidates,
+                    final_results,
+                    final_truncated,
+                    final_cache_hit,
+                    final_error,
+                )
+            }
+            .Cancelled { call, .. } => {
+                if call is .Some(cid) {
+                    let _ = router.cancel(std.text.show(cid))
+                }
+            }
+            _ => ()
+        }
+    }
+
+    try {
+        let _ = runner.flush(mut session)?
+    } catch {
+        mcp.stdio.Error { .. } => {
+            std.sys.Stdio.eprintln("revctx: transport_error: failed flushing stdout")
+            return 1
+        }
+    }
+    match runner.stop_reason() {
+        .Eof | .BrokenPipe => 0,
+        .Running => 0,
+    }
+}
+
+/// Process entry point returning exit status (`0` on clean exit, EOF, or broken pipe).
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let raw_args = std.os.args()
+    let cfg = match try parse_args(raw_args) {
+        .Ok(c) => c,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("revctx: ${err.code()}: ${err.message()}")
+            return 2
+        }
+    }
+    if cfg.show_version {
+        return if write_stdout_line(version_banner()) { 0 } else { 1 }
+    }
+    if cfg.show_help {
+        return if write_stdout_line(help_text()) { 0 } else { 1 }
+    }
+    run_server(cfg)
+}

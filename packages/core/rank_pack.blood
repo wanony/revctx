@@ -1,0 +1,537 @@
+/// Pure deterministic tokenization, scoring, merging, and byte-budgeted packing (`caps: []`).
+///
+/// This module is intentionally small, readable, and side-effect free so the ranking and
+/// packing policy can be inspected, tested, and replaced independently of Git storage or MCP.
+///
+/// Core invariants:
+/// - Zero capabilities (`caps: []`): no filesystem, network, clock, environment, or randomness.
+/// - Total determinism: `rank_and_pack` produces identical output for any permutation of input
+///   candidates because ties are broken by `(score DESC, path ASC, start_line ASC, blob_oid ASC)`.
+/// - Merge idempotence: `dedupe_and_merge_candidates(dedupe_and_merge_candidates(xs, g), g)`
+///   equals `dedupe_and_merge_candidates(xs, g)`.
+/// - Hard budgets: `used_bytes <= max_bytes` and `items.len() <= max_results` always hold.
+/// - UTF-8 safety: single-item truncation always snaps down via `floor_char_boundary`.
+/// - Overflow safety: line-gap merge bounds saturate instead of wrapping on `u64.MAX`.
+namespace revctx.core
+
+/// Maximum number of deduplicated query terms retained by `tokenize_query`.
+pub const MAX_QUERY_TERMS: u64 = 16
+
+/// Maximum trimmed raw query length (bytes) eligible for exact-phrase and fuzzy line bonuses.
+priv const MAX_FUZZY_QUERY_BYTES: u64 = 64
+
+/// Scoring weight for a case-insensitive match of the full trimmed query string.
+priv const SCORE_EXACT_PHRASE: i64 = 40
+
+/// Scoring weight per distinct query term found in the candidate window text.
+priv const SCORE_DISTINCT_TERM: i64 = 12
+
+/// Scoring weight per repeated term occurrence in the window text (capped per term).
+priv const SCORE_TERM_FREQ: i64 = 3
+
+/// Maximum number of occurrences per term credited by `SCORE_TERM_FREQ` (anti-spam cap).
+priv const MAX_TERM_FREQ_HITS: u64 = 3
+
+/// Scoring weight per distinct query term found in the lowercased repository-relative path.
+priv const SCORE_PATH_TERM: i64 = 8
+
+/// Upper bound on the optional `pkg/fuzzy` Smith-Waterman bonus added to a window score.
+priv const MAX_FUZZY_BONUS: i64 = 20
+
+/// One scored candidate snippet from a committed blob before deduplication and packing.
+@derive(Eq, Show)
+pub struct Candidate {
+    pub path: str
+    pub blob_oid: str
+    pub start_line: u64
+    pub end_line: u64
+    pub score: i64
+    pub excerpt: str
+}
+
+/// One packed result returned within the caller's byte and item budgets.
+@derive(Eq, Show, std.Json)
+pub struct PackedItem {
+    pub path: str
+    pub blob_oid: str
+    pub start_line: u64
+    pub end_line: u64
+    pub score: i64
+    pub excerpt: str
+    pub byte_len: u64
+    pub truncated: bool
+}
+
+/// Deterministic, byte-budgeted packing result for a set of ranked candidates.
+@derive(Eq, Show, std.Json)
+pub struct PackedContext {
+    pub items: Vec<PackedItem>
+    pub used_bytes: u64
+    pub max_bytes: u64
+    pub total_candidates: u64
+    pub omitted_candidates: u64
+    pub truncated: bool
+    pub hint: str
+}
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn ascii_lower_copy(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(to_ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b {
+        .Less
+    } else if a > b {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+/// Splits `query` into lowercase ASCII alphanumeric tokens (`[a-z0-9]`).
+///
+/// Rules:
+/// - Non-alphanumeric characters (including `_`, `/`, `.`, punctuation, and whitespace) act as
+///   separators, so `compute_fee` tokenizes cleanly into `["compute", "fee"]`.
+/// - First-seen order is preserved and duplicates are removed.
+/// - Single-character tokens are dropped unless *every* unique token has length 1.
+/// - At most `MAX_QUERY_TERMS` (16) tokens are returned.
+pub fn tokenize_query(query: str) -> Vec<str> {
+    let unique: Vec<str> = []
+    let n = query.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && !is_ascii_alnum(query.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < n && is_ascii_alnum(query.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let buf = std.bytes.Bytes.with_capacity(i - start)
+            for k in start..i {
+                buf.push_byte(to_ascii_lower_byte(query.byte(k)))
+            }
+            let tok_opt: Option<str> = try {
+                .Some(buf.to_str()?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if tok_opt is .Some(tok) && !tok.is_empty() && !unique.contains(tok) {
+                unique.push(move tok)
+            }
+        }
+    }
+
+    let has_multi = for tok in unique {
+        if tok.len() >= 2 {
+            break true
+        }
+    } else {
+        false
+    }
+
+    let out: Vec<str> = []
+    for tok in unique {
+        if out.len() >= MAX_QUERY_TERMS {
+            break
+        }
+        if !has_multi || tok.len() >= 2 {
+            out.push(tok.clone())
+        }
+    }
+    out
+}
+
+/// Counts non-overlapping occurrences of `needle` inside `hay`, stopping at `cap`.
+priv fn count_occurrences_capped(hay: str, needle: str, cap: u64) -> u64 {
+    if needle.is_empty() || cap == 0 {
+        return 0
+    }
+    let hits: u64 = 0
+    let from: u64 = 0
+    let nlen = needle.len()
+    while hits < cap && from <= hay.len() {
+        let pos = hay.find_from(needle, from) catch { NotFound => break }
+        hits += 1
+        from = saturating_add_u64(pos, nlen)
+    }
+    hits
+}
+
+/// Reusable `pkg/fuzzy` scorer handle owned by `revctx.core` so callers outside this package
+/// can score many windows with a single warm `fuzzy.Matcher` without depending on `fuzzy` directly.
+pub struct WindowScorer {
+    priv matcher: fuzzy.Matcher
+}
+
+/// Creates a case-insensitive `WindowScorer` backed by a warm `fuzzy.Matcher`.
+pub fn WindowScorer.new() -> WindowScorer {
+    WindowScorer { matcher: fuzzy.Matcher.new(.Insensitive) }
+}
+
+/// Scores a window using this reusable `WindowScorer`.
+pub fn WindowScorer.score(
+    mut s: WindowScorer,
+    query_raw: str,
+    query_terms: [str],
+    path: str,
+    window_text: str,
+) -> i64 {
+    score_window(query_raw, query_terms, path, window_text, mut s.matcher)
+}
+
+/// Scores one candidate window using transparent integer weights plus a bounded `pkg/fuzzy` bonus.
+///
+/// Weights:
+/// - Exact trimmed query substring in `window_text` (case-insensitive, len >= 2): `+40`
+/// - Distinct term match in `window_text`: `+12` per term
+/// - Term frequency in `window_text` (capped at `3` hits per term): `+3` per hit
+/// - Distinct term match in `path`: `+8` per term
+/// - Best line `fuzzy.Matcher.score_only` score (only when `trimmed_query.len() <= 64`): `0..=20`
+pub fn score_window(
+    query_raw: str,
+    query_terms: [str],
+    path: str,
+    window_text: str,
+    mut matcher: fuzzy.Matcher,
+) -> i64 {
+    let score: i64 = 0
+    let win_lower = ascii_lower_copy(window_text)
+    let path_lower = ascii_lower_copy(path)
+    let trimmed = ascii_lower_copy(query_raw.trim())
+
+    // 1. Exact phrase bonus for the full trimmed query string.
+    if trimmed.len() >= 2 && win_lower.contains(trimmed) {
+        score += SCORE_EXACT_PHRASE
+    }
+
+    // 2. Per-term coverage, capped term frequency, and path bonus.
+    for term_raw in query_terms {
+        let term = ascii_lower_copy(term_raw)
+        if term.is_empty() {
+            continue
+        }
+        let hits = count_occurrences_capped(win_lower, term, MAX_TERM_FREQ_HITS)
+        if hits > 0 {
+            score += SCORE_DISTINCT_TERM + (hits.to_i64() * SCORE_TERM_FREQ)
+        }
+        if path_lower.contains(term) {
+            score += SCORE_PATH_TERM
+        }
+    }
+
+    // 3. Bounded Smith-Waterman line bonus via `pkg/fuzzy` for short/normal queries.
+    if !trimmed.is_empty() && trimmed.len() <= MAX_FUZZY_QUERY_BYTES {
+        let q_bytes = std.bytes.of_str(trimmed)
+        let best_fuzzy: i64 = 0
+        for line in window_text.lines() {
+            if line.is_empty() {
+                continue
+            }
+            let line_bytes = std.bytes.of_str(line)
+            if matcher.score_only(q_bytes.view_of(), line_bytes.view_of()) is .Some(raw_s) {
+                let clamped = std.num.clamp<i64>(raw_s, 0, MAX_FUZZY_BONUS)
+                if clamped > best_fuzzy {
+                    best_fuzzy = clamped
+                }
+                if best_fuzzy == MAX_FUZZY_BONUS {
+                    break
+                }
+            }
+        }
+        score += best_fuzzy
+    }
+
+    score
+}
+
+/// Returns the byte offset immediately after skipping `skip_lines` newline-terminated lines.
+priv fn byte_offset_after_lines(s: str, skip_lines: u64) -> u64 {
+    if skip_lines == 0 {
+        return 0
+    }
+    let skipped: u64 = 0
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n && skipped < skip_lines {
+        if s.byte(pos) == '\n' {
+            skipped += 1
+        }
+        pos += 1
+    }
+    pos
+}
+
+/// Appends the non-overlapping suffix of `next` onto `cur` when merging two candidate windows.
+/// Callers with access to the full committed blob (like `revctx.gitstore`) should merge line
+/// intervals *before* slicing so excerpts stay 100% verbatim across line gaps.
+priv fn merge_candidate_excerpt(cur: Candidate, next: Candidate) -> str {
+    if next.end_line <= cur.end_line {
+        return cur.excerpt.clone()
+    }
+    let overlap_lines: u64 = if next.start_line <= cur.end_line {
+        saturating_add_u64(cur.end_line - next.start_line, 1)
+    } else {
+        0
+    }
+    let suffix_start = byte_offset_after_lines(next.excerpt, overlap_lines)
+    if suffix_start >= next.excerpt.len() {
+        return cur.excerpt.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(cur.excerpt.len() + 1 + (next.excerpt.len() - suffix_start))
+    out.push_str(cur.excerpt)
+    if !cur.excerpt.is_empty() && !cur.excerpt.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    out.push_str(next.excerpt[suffix_start..next.excerpt.len()])
+    out.to_str() catch { std.Malformed { .. } => cur.excerpt.clone() }
+}
+
+/// Total merge-phase sort key: `(path ASC, blob_oid ASC, start_line ASC, end_line ASC, score DESC, excerpt ASC)`.
+priv fn cmp_for_merge(a: Candidate, b: Candidate) -> Ordering {
+    let by_path = std.text.cmp(a.path, b.path)
+    if !(by_path is .Equal) { return by_path }
+    let by_oid = std.text.cmp(a.blob_oid, b.blob_oid)
+    if !(by_oid is .Equal) { return by_oid }
+    let by_start = cmp_u64(a.start_line, b.start_line)
+    if !(by_start is .Equal) { return by_start }
+    let by_end = cmp_u64(a.end_line, b.end_line)
+    if !(by_end is .Equal) { return by_end }
+    let by_score = cmp_i64(b.score, a.score)
+    if !(by_score is .Equal) { return by_score }
+    std.text.cmp(a.excerpt, b.excerpt)
+}
+
+/// Total ranking sort key: `(score DESC, path ASC, start_line ASC, blob_oid ASC, excerpt ASC)`.
+priv fn cmp_for_rank(a: Candidate, b: Candidate) -> Ordering {
+    let by_score = cmp_i64(b.score, a.score)
+    if !(by_score is .Equal) { return by_score }
+    let by_path = std.text.cmp(a.path, b.path)
+    if !(by_path is .Equal) { return by_path }
+    let by_start = cmp_u64(a.start_line, b.start_line)
+    if !(by_start is .Equal) { return by_start }
+    let by_oid = std.text.cmp(a.blob_oid, b.blob_oid)
+    if !(by_oid is .Equal) { return by_oid }
+    std.text.cmp(a.excerpt, b.excerpt)
+}
+
+/// Computes the inclusive 1-indexed ending line corresponding to non-empty UTF-8 slice `kept`
+/// starting at `start_line`, matching `extract_line_excerpt` trailing-newline semantics.
+priv fn effective_end_line(start_line: u64, kept: str) -> u64 {
+    let n = kept.len()
+    if n == 0 {
+        return start_line
+    }
+    let newlines: u64 = 0
+    for i in 0..n {
+        if kept.byte(i) == '\n' {
+            newlines += 1
+        }
+    }
+    let line_count: u64 = if kept.byte(n - 1) == '\n' {
+        if newlines == 0 { 1 } else { newlines }
+    } else {
+        newlines + 1
+    }
+    saturating_add_u64(start_line, line_count - 1)
+}
+
+/// Deduplicates and merges overlapping or nearby candidate windows within the same `(path, blob_oid)`.
+/// Two windows merge when `next.start_line <= cur.end_line + merge_gap_lines + 1` (saturating).
+/// The merged candidate keeps `max(cur.score, next.score)` and spans `[cur.start_line, max_end]`.
+pub fn dedupe_and_merge_candidates(move candidates: Vec<Candidate>, merge_gap_lines: u64) -> Vec<Candidate> {
+    if candidates.len() <= 1 {
+        return candidates
+    }
+    candidates.sort_by(cmp_for_merge)
+
+    let merged: Vec<Candidate> = []
+    let has_cur = false
+    let cur = Candidate {
+        path: "",
+        blob_oid: "",
+        start_line: 0,
+        end_line: 0,
+        score: 0,
+        excerpt: "",
+    }
+
+    for i in 0..candidates.len() {
+        let cand = candidates[i]
+        if !has_cur {
+            cur = Candidate {
+                path: cand.path.clone(),
+                blob_oid: cand.blob_oid.clone(),
+                start_line: cand.start_line,
+                end_line: cand.end_line,
+                score: cand.score,
+                excerpt: cand.excerpt.clone(),
+            }
+            has_cur = true
+            continue
+        }
+        let same_blob = cur.path == cand.path && cur.blob_oid == cand.blob_oid
+        let merge_limit = saturating_add_u64(saturating_add_u64(cur.end_line, merge_gap_lines), 1)
+        if same_blob && cand.start_line <= merge_limit {
+            let new_excerpt = merge_candidate_excerpt(cur, cand)
+            cur.end_line = std.num.max<u64>(cur.end_line, cand.end_line)
+            cur.score = std.num.max<i64>(cur.score, cand.score)
+            cur.excerpt = move new_excerpt
+        } else {
+            merged.push(move cur)
+            cur = Candidate {
+                path: cand.path.clone(),
+                blob_oid: cand.blob_oid.clone(),
+                start_line: cand.start_line,
+                end_line: cand.end_line,
+                score: cand.score,
+                excerpt: cand.excerpt.clone(),
+            }
+        }
+    }
+
+    if has_cur {
+        merged.push(move cur)
+    }
+    merged
+}
+
+/// Deterministically deduplicates, ranks, and packs candidates into a strict byte and count budget.
+///
+/// Packing policy (top-k prefix):
+/// - First deduplicates overlapping/adjacent windows (`merge_gap_lines: 0`).
+///   `total_candidates` and `omitted_candidates` count these deduplicated windows.
+/// - Sorts strictly by `(score DESC, path ASC, start_line ASC, blob_oid ASC)`.
+/// - Walks candidates in rank order and stops at the first item that does not fit `max_bytes`
+///   (unless `items` is still empty and `max_bytes > 0`, in which case that single top hit is
+///   truncated on a UTF-8 character boundary via `floor_char_boundary`).
+/// - Guarantees `used_bytes <= max_bytes`, `items.len() <= max_results`, and valid UTF-8.
+pub fn rank_and_pack(move candidates: Vec<Candidate>, max_bytes: u64, max_results: u64) -> PackedContext {
+    let deduped = dedupe_and_merge_candidates(move candidates, 0)
+    let total = deduped.len()
+    if total == 0 {
+        return PackedContext {
+            items: [],
+            used_bytes: 0,
+            max_bytes,
+            total_candidates: 0,
+            omitted_candidates: 0,
+            truncated: false,
+            hint: "no_matches",
+        }
+    }
+
+    deduped.sort_by(cmp_for_rank)
+
+    if max_bytes == 0 || max_results == 0 {
+        let hint = if max_bytes == 0 { "truncated_max_bytes" } else { "truncated_max_results" }
+        return PackedContext {
+            items: [],
+            used_bytes: 0,
+            max_bytes,
+            total_candidates: total,
+            omitted_candidates: total,
+            truncated: true,
+            hint,
+        }
+    }
+
+    let items: Vec<PackedItem> = []
+    let used_bytes: u64 = 0
+    let any_item_truncated = false
+    let hit_bytes_limit = false
+
+    for cand in deduped {
+        if items.len() >= max_results {
+            break
+        }
+        let remaining = max_bytes - used_bytes
+        let cand_len = cand.excerpt.len()
+        if cand_len <= remaining {
+            used_bytes += cand_len
+            items.push(PackedItem {
+                path: cand.path.clone(),
+                blob_oid: cand.blob_oid.clone(),
+                start_line: cand.start_line,
+                end_line: cand.end_line,
+                score: cand.score,
+                excerpt: cand.excerpt.clone(),
+                byte_len: cand_len,
+                truncated: false,
+            })
+        } else if items.is_empty() && remaining > 0 {
+            let cut = cand.excerpt.floor_char_boundary(remaining)
+            if cut == 0 {
+                hit_bytes_limit = true
+                break
+            }
+            let piece = cand.excerpt[0..cut].clone()
+            let eff_end = effective_end_line(cand.start_line, piece)
+            used_bytes = cut
+            any_item_truncated = true
+            hit_bytes_limit = true
+            items.push(PackedItem {
+                path: cand.path.clone(),
+                blob_oid: cand.blob_oid.clone(),
+                start_line: cand.start_line,
+                end_line: eff_end,
+                score: cand.score,
+                excerpt: move piece,
+                byte_len: cut,
+                truncated: true,
+            })
+            break
+        } else {
+            hit_bytes_limit = true
+            break
+        }
+    }
+
+    let omitted = total - items.len()
+    let truncated = omitted > 0 || any_item_truncated
+    let hint = if !truncated {
+        "complete"
+    } else if hit_bytes_limit || any_item_truncated {
+        "truncated_max_bytes"
+    } else {
+        "truncated_max_results"
+    }
+
+    PackedContext {
+        items,
+        used_bytes,
+        max_bytes,
+        total_candidates: total,
+        omitted_candidates: omitted,
+        truncated,
+        hint,
+    }
+}

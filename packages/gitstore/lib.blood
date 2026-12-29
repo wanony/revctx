@@ -1,0 +1,6 @@
+/// Root module for `revctx.gitstore`.
+namespace revctx.gitstore
+
+pub fn gitstore_version() -> str {
+    "0.1.0"
+}

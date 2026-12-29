@@ -1,0 +1,594 @@
+/// Read-only immutable committed Git object reader over `pkg/git`.
+/// Zero `.Process`, zero `.Net`, zero worktree fallback, and zero HEAD fallback.
+namespace revctx.gitstore
+
+/// Fail-closed error enum for repository opening and pinned excerpt reads.
+/// Messages never include absolute host paths or raw `std.sys.IoError` path strings.
+@derive(Eq, Show)
+pub enum GitStoreError {
+    Policy { error: revctx.core.PolicyError }
+    NotARepo
+    RepoRootMismatch
+    UnsupportedExtension { name: str }
+    RevisionNotFound
+    PathNotFound
+    SymlinkRefused
+    SubmoduleRefused
+    NotAFile
+    ObjectError { kind: str }
+    IoError
+}
+
+/// Stable snake_case error code for `e`.
+pub fn GitStoreError.code(e: GitStoreError) -> str {
+    match e {
+        .Policy { error } => error.code(),
+        .NotARepo => "not_a_repo",
+        .RepoRootMismatch => "repo_root_mismatch",
+        .UnsupportedExtension { .. } => "unsupported_extension",
+        .RevisionNotFound => "revision_not_found",
+        .PathNotFound => "path_not_found",
+        .SymlinkRefused => "symlink_refused",
+        .SubmoduleRefused => "submodule_refused",
+        .NotAFile => "not_a_file",
+        .ObjectError { .. } => "object_error",
+        .IoError => "io_error",
+    }
+}
+
+/// Sanitized human-readable message for `e` (never echoes host paths or raw IO errors).
+pub fn GitStoreError.message(e: GitStoreError) -> str {
+    match e {
+        .Policy { error } => error.message(),
+        .NotARepo => "target directory is not a Git repository",
+        .RepoRootMismatch => "resolved repository root does not match requested root",
+        .UnsupportedExtension { name } => "repository uses unsupported Git extension: ${name}",
+        .RevisionNotFound => "revision could not be resolved to a commit",
+        .PathNotFound => "path was not found in the resolved commit tree",
+        .SymlinkRefused => "symbolic links are refused by policy",
+        .SubmoduleRefused => "submodule gitlinks are refused by policy",
+        .NotAFile => "path does not refer to a regular file blob",
+        .ObjectError { kind } => "Git object read failed (${kind})",
+        .IoError => "repository IO operation failed",
+    }
+}
+
+/// Immutable committed excerpt result with full resolved commit and blob OIDs.
+@derive(Eq, Show, std.Json)
+pub struct PinnedExcerpt {
+    pub resolved_oid: str
+    pub blob_oid: str
+    pub path: str
+    pub start_line: u64
+    pub end_line: u64
+    pub total_lines: u64
+    pub excerpt: str
+    pub byte_len: u64
+    pub truncated: bool
+    pub source: str
+    pub worktree_status: str
+    pub hint: str
+}
+
+/// Read-only snapshot reader bound to one exact Git repository root.
+pub struct GitSnapshotStore {
+    priv repo: git.Repo
+    priv store: git.object.Store
+    priv max_blob_bytes: u64
+    priv repo_root_resolved: str
+}
+
+/// Formats a big-endian 4-byte Git index extension signature as a safe ASCII label.
+priv fn format_ext_sig(code: u32) -> str {
+    let bytes: [u8; 4] = [
+        ((code >> 24u32) & 0xFFu32).to_u8(),
+        ((code >> 16u32) & 0xFFu32).to_u8(),
+        ((code >> 8u32) & 0xFFu32).to_u8(),
+        (code & 0xFFu32).to_u8(),
+    ]
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    let all_ascii: bool = true
+    for i in 0u64..4u64 {
+        let b: u8 = bytes[i]
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        } else {
+            all_ascii = false
+        }
+    }
+    if all_ascii {
+        out.to_str() catch { std.Malformed { .. } => "unknown_index_ext" }
+    } else {
+        "unknown_index_ext"
+    }
+}
+
+/// Maps `git.Error` to a sanitized `GitStoreError`.
+priv fn map_git_error(e: git.Error, in_rev_phase: bool) -> GitStoreError {
+    match e {
+        .NotARepo => .NotARepo,
+        .UnsupportedFormat => .UnsupportedExtension { name: "repo_format_or_extension" },
+        .PathNotFound => .PathNotFound,
+        .RefNotFound | .BadRevSpec => .RevisionNotFound,
+        .ObjectNotFound => if in_rev_phase { .RevisionNotFound } else { .ObjectError { kind: "object_not_found" } },
+        .AmbiguousPrefix => if in_rev_phase { .RevisionNotFound } else { .ObjectError { kind: "ambiguous_prefix" } },
+        .InvalidOid => if in_rev_phase { .RevisionNotFound } else { .ObjectError { kind: "invalid_oid" } },
+        .ObjectTooLarge { .. } => .Policy { error: .BlobTooLarge },
+        .BadGitFile => .ObjectError { kind: "bad_git_file" },
+        .BadObject { .. } => .ObjectError { kind: "bad_object" },
+        .BadPack { .. } => .ObjectError { kind: "bad_pack" },
+        .BadPackIndex { .. } => .ObjectError { kind: "bad_pack_index" },
+        .BadDelta { .. } => .ObjectError { kind: "bad_delta" },
+        .DeltaDepthExceeded => .ObjectError { kind: "delta_depth_exceeded" },
+        .DeltaCycle => .ObjectError { kind: "delta_cycle" },
+        .ChecksumMismatch => .ObjectError { kind: "checksum_mismatch" },
+        .DecompressFailed => .ObjectError { kind: "decompress_failed" },
+        .BadRef => .ObjectError { kind: "bad_ref" },
+        .RefLoop => .ObjectError { kind: "ref_loop" },
+        .Index { error } => match error {
+            .UnsupportedExtension { code } => .UnsupportedExtension { name: format_ext_sig(code) },
+            _ => .ObjectError { kind: "index_error" },
+        },
+    }
+}
+
+/// Whether resolved path `candidate` equals `root` or lies strictly beneath `root/`.
+priv fn is_within_root(candidate: str, root: str) -> bool {
+    if candidate == root { return true }
+    let rlen: u64 = root.len()
+    if rlen == 0u64 { return false }
+    if root == "/" { return candidate.starts_with("/") }
+    candidate.len() > rlen && candidate.starts_with(root) && candidate.byte(rlen) == '/'
+}
+
+/// Verifies `repo.root`, `repo.git_dir`, `repo.common_dir`, `repo.objects_dir()`, every immediate
+/// child of `objects_dir` (including `pack/`, `info/`, and loose fan-out dirs), and every entry
+/// inside `objects/pack/` all resolve within `want_root`, refusing external `.git` pointers,
+/// symlink escapes, and descendant symlink redirects out of the configured repository root.
+priv fn validate_dir_children_within(dir: str, want_root: str) needs { std.sys.Fs } fails { GitStoreError } {
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return,
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    for entry in entries {
+        let child: str = std.path.join_in(flavor, dir, entry.name)
+        let resolved: str = try {
+            std.sys.Fs.resolve(child)?
+        } catch {
+            std.sys.IoError { .. } => fail .RepoRootMismatch,
+        }
+        if !is_within_root(resolved, want_root) { fail .RepoRootMismatch }
+    }
+}
+
+priv fn validate_repo_containment(want_root: str, repo: git.Repo) needs { std.sys.Fs } fails { GitStoreError } {
+    if repo.bare { fail .RepoRootMismatch }
+    let actual_root: str = try {
+        std.sys.Fs.resolve(repo.root)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if actual_root != want_root { fail .RepoRootMismatch }
+
+    let resolved_git: str = try {
+        std.sys.Fs.resolve(repo.git_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if !is_within_root(resolved_git, want_root) { fail .RepoRootMismatch }
+
+    let resolved_common: str = try {
+        std.sys.Fs.resolve(repo.common_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if !is_within_root(resolved_common, want_root) { fail .RepoRootMismatch }
+
+    let objects_dir: str = repo.objects_dir()
+    let resolved_objects: str = try {
+        std.sys.Fs.resolve(objects_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if !is_within_root(resolved_objects, want_root) { fail .RepoRootMismatch }
+
+    validate_dir_children_within(objects_dir, want_root)?
+    validate_dir_children_within(repo.packs_dir(), want_root)?
+}
+
+/// Checks fail-closed repository format and unsupported extension markers without reading any
+/// worktree file contents. Refuses `objects/info/alternates` so reads stay bound to one ODB.
+priv fn validate_repo_extensions(repo: git.Repo) -> git.ObjectFormat needs { std.sys.Fs } fails { GitStoreError } {
+    let fmt: git.ObjectFormat = try {
+        repo.object_format()?
+    } catch {
+        git.Error.UnsupportedFormat => fail .UnsupportedExtension { name: "repo_format_or_extension" },
+        std.sys.IoError { .. } => fail .IoError,
+        e => fail map_git_error(e, false),
+    }
+
+    let flavor: std.path.PathFlavor = std.path.host_flavor()
+    let info_dir: str = std.path.join_in(flavor, repo.objects_dir(), "info")
+    let alternates_path: str = std.path.join_in(flavor, info_dir, "alternates")
+    let has_alternates: bool = try {
+        std.sys.Fs.exists(alternates_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if has_alternates { fail .UnsupportedExtension { name: "alternates" } }
+
+    let midx_path: str = std.path.join_in(flavor, repo.packs_dir(), "multi-pack-index")
+    let has_midx: bool = try {
+        std.sys.Fs.exists(midx_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if has_midx { fail .UnsupportedExtension { name: "multi-pack-index" } }
+
+    let reftable_path: str = std.path.join_in(flavor, repo.common_dir, "reftable")
+    let has_reftable: bool = try {
+        std.sys.Fs.exists(reftable_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if has_reftable { fail .UnsupportedExtension { name: "reftable" } }
+
+    let index_path: str = repo.index_path()
+    let has_index: bool = try {
+        std.sys.Fs.exists(index_path)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+    }
+    if has_index {
+        let opts: git.index.Options = git.index.Options { object: fmt }
+        let _ = try {
+            git.index.read_with(repo.git_dir, opts)?
+        } catch {
+            git.index.Error.UnsupportedExtension { code } => {
+                fail .UnsupportedExtension { name: format_ext_sig(code) }
+            },
+            git.index.Error.NotARepo => fail .NotARepo,
+            std.sys.IoError { .. } => fail .IoError,
+            _ => fail .ObjectError { kind: "index_error" },
+        }
+    }
+
+    fmt
+}
+
+/// Opens a `GitSnapshotStore` strictly bound to `repo_root` (no parent-directory walk-up).
+pub fn GitSnapshotStore.open(
+    repo_root: str,
+    max_blob_bytes: u64,
+) -> GitSnapshotStore needs { std.sys.Fs } fails { GitStoreError } {
+    let want_root: str = try {
+        std.sys.Fs.resolve(repo_root)?
+    } catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => fail .NotARepo,
+        std.sys.IoError { kind: std.sys.IoKind.NotDir, .. } => fail .NotARepo,
+        std.sys.IoError { .. } => fail .IoError,
+    }
+
+    let repo: git.Repo = try {
+        git.open(repo_root)?
+    } catch {
+        git.Error.NotARepo => fail .NotARepo,
+        git.Error.UnsupportedFormat => fail .UnsupportedExtension { name: "repo_format_or_extension" },
+        std.sys.IoError { .. } => fail .IoError,
+        e => fail map_git_error(e, false),
+    }
+
+    validate_repo_containment(want_root, repo)?
+    let _fmt: git.ObjectFormat = validate_repo_extensions(repo)?
+
+    let store: git.object.Store = try {
+        git.object.Store.open(repo)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+        e => fail map_git_error(e, false),
+    }
+    // Leave upstream `store.max_object_bytes` at its 64 MiB default so commits/trees decode even
+    // when `max_blob_bytes` is small; returned blob size is enforced explicitly against
+    // `s.max_blob_bytes` in `lookup_blob_at_commit` and `search.blood`. Note that upstream
+    // `pkg/git` `Store.packs` keeps its own private 64 MiB limit for packed delta chains.
+    GitSnapshotStore {
+        repo: repo,
+        store: store,
+        max_blob_bytes: max_blob_bytes,
+        repo_root_resolved: want_root,
+    }
+}
+
+/// Re-validates repository containment and extensions before reloading pack metadata.
+priv fn reload_object_store(mut s: GitSnapshotStore) needs { std.sys.Fs } fails { GitStoreError } {
+    validate_repo_containment(s.repo_root_resolved, s.repo)?
+    let _fmt: git.ObjectFormat = validate_repo_extensions(s.repo)?
+    let new_store: git.object.Store = try {
+        git.object.Store.open(s.repo)?
+    } catch {
+        std.sys.IoError { .. } => fail .IoError,
+        e => fail map_git_error(e, false),
+    }
+    s.store = new_store
+}
+
+/// Single raw-OID resolution outcome (before peeling to a commit).
+priv enum RawOidOutcome {
+    Ok { oid: git.Oid }
+    RetryPackReload { fallback_err: GitStoreError }
+    Err { error: GitStoreError }
+}
+
+/// Shared outcome for single peel-to-commit attempt on an already-resolved immutable `oid`.
+priv enum CommitResolveOutcome {
+    Ok { commit_oid: git.Oid, commit: git.object.Commit }
+    RetryPackReload { fallback_err: GitStoreError }
+    Err { error: GitStoreError }
+}
+
+/// Resolves `rev` to a raw `git.Oid`. Exact full-width hexadecimal OIDs bypass `git.rev.rev_parse`
+/// ref lookup so a branch or tag named after a commit OID can never shadow the immutable OID.
+priv fn resolve_raw_oid_once(mut s: GitSnapshotStore, rev: str) -> RawOidOutcome needs { std.sys.Fs } {
+    let want_hex_len: u64 = s.store.format.hex_len()
+    let direct_oid: Option<git.Oid> = if rev.len() == want_hex_len {
+        git.Oid.try_from_hex(rev)
+    } else {
+        .None
+    }
+
+    match direct_oid {
+        .Some(exact) => {
+            if exact.format() == s.store.format {
+                .Ok { oid: exact }
+            } else {
+                .Err { error: .RevisionNotFound }
+            }
+        },
+        .None => {
+            try {
+                .Ok { oid: git.rev.rev_parse(s.repo, mut s.store, rev)? }
+            } catch {
+                git.Error.ObjectNotFound => .RetryPackReload { fallback_err: .RevisionNotFound },
+                std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                    .RetryPackReload { fallback_err: .RevisionNotFound }
+                },
+                std.sys.IoError { .. } => .Err { error: .IoError },
+                e => .Err { error: map_git_error(e, true) },
+            }
+        },
+    }
+}
+
+/// Peels an already-resolved immutable `oid` to a commit without ever re-resolving ref names.
+priv fn peel_oid_to_commit_once(mut s: GitSnapshotStore, oid: git.Oid) -> CommitResolveOutcome needs { std.sys.Fs } {
+    let pair: (git.Oid, git.object.Commit) = try {
+        s.store.peel_to_commit(oid)?
+    } catch {
+        git.Error.ObjectNotFound => return .RetryPackReload { fallback_err: .RevisionNotFound },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            return .RetryPackReload { fallback_err: .RevisionNotFound }
+        },
+        std.sys.IoError { .. } => return .Err { error: .IoError },
+        e => return .Err { error: map_git_error(e, true) },
+    }
+    .Ok { commit_oid: pair.0, commit: pair.1 }
+}
+
+/// Resolves `rev` to `(commit_oid, tree_oid)`. Once `rev` resolves to a raw `target_oid`, any
+/// pack-reload retry during peeling uses strictly that immutable `target_oid` (never `rev`).
+priv fn resolve_commit_with_retry(
+    mut s: GitSnapshotStore,
+    rev: str,
+) -> (git.Oid, git.Oid) needs { std.sys.Fs } fails { GitStoreError } {
+    let raw_first: RawOidOutcome = resolve_raw_oid_once(mut s, rev)
+    let raw_final: RawOidOutcome = match raw_first {
+        .RetryPackReload { fallback_err } => {
+            let reloaded: Result<(), GitStoreError> = try {
+                reload_object_store(mut s)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match reloaded {
+                .Ok(_) => match resolve_raw_oid_once(mut s, rev) {
+                    .RetryPackReload { fallback_err: second_err } => .Err { error: second_err },
+                    other => other,
+                },
+                .Err(_) => .Err { error: fallback_err },
+            }
+        },
+        other => other,
+    }
+
+    let target_oid: git.Oid = match raw_final {
+        .Ok { oid } => oid,
+        .Err { error } => fail error,
+        .RetryPackReload { fallback_err } => fail fallback_err,
+    }
+
+    let peel_first: CommitResolveOutcome = peel_oid_to_commit_once(mut s, target_oid)
+    let peel_final: CommitResolveOutcome = match peel_first {
+        .RetryPackReload { fallback_err } => {
+            let reloaded: Result<(), GitStoreError> = try {
+                reload_object_store(mut s)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match reloaded {
+                .Ok(_) => match peel_oid_to_commit_once(mut s, target_oid) {
+                    .RetryPackReload { fallback_err: second_err } => .Err { error: second_err },
+                    other => other,
+                },
+                .Err(_) => .Err { error: fallback_err },
+            }
+        },
+        other => other,
+    }
+
+    match move peel_final {
+        .Ok { commit_oid, commit } => (commit_oid, commit.tree),
+        .Err { error } => fail error,
+        .RetryPackReload { fallback_err } => fail fallback_err,
+    }
+}
+
+/// Result of a single pinned blob lookup against an already-resolved immutable `commit_oid`.
+priv enum BlobLookupOutcome {
+    Ok { blob_oid: git.Oid, bytes: Vec<u8> }
+    RetryPackReload { fallback_err: GitStoreError }
+    Err { error: GitStoreError }
+}
+
+/// Reads `canonical_path` strictly from immutable `commit_oid`'s tree (never re-resolving refs).
+priv fn lookup_blob_at_commit(
+    mut s: GitSnapshotStore,
+    commit_oid: git.Oid,
+    canonical_path: str,
+) -> BlobLookupOutcome needs { std.sys.Fs } {
+    let commit: git.object.Commit = try {
+        s.store.read_commit(commit_oid)?
+    } catch {
+        git.Error.ObjectNotFound => {
+            return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            return .RetryPackReload { fallback_err: .IoError }
+        },
+        std.sys.IoError { .. } => return .Err(.IoError),
+        e => return .Err(map_git_error(e, false)),
+    }
+
+    let entry: git.object.TreeEntry = try {
+        s.store.read_tree_path(commit.tree, canonical_path)?
+    } catch {
+        git.Error.ObjectNotFound => {
+            return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            return .RetryPackReload { fallback_err: .IoError }
+        },
+        std.sys.IoError { .. } => return .Err(.IoError),
+        e => return .Err(map_git_error(e, false)),
+    }
+
+    if entry.is_symlink() { return .Err(.SymlinkRefused) }
+    if entry.is_gitlink() { return .Err(.SubmoduleRefused) }
+    if !entry.is_file() { return .Err(.NotAFile) }
+
+    // Loose and non-delta packed headers avoid full inflation; packed delta chains still decode
+    // up to `s.store.max_object_bytes` in upstream `pkg/git` before returning size.
+    let hdr: git.object.Header = try {
+        s.store.read_header(entry.oid)?
+    } catch {
+        git.Error.ObjectNotFound => {
+            return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            return .RetryPackReload { fallback_err: .IoError }
+        },
+        std.sys.IoError { .. } => return .Err(.IoError),
+        e => return .Err(map_git_error(e, false)),
+    }
+    if hdr.size > s.max_blob_bytes {
+        return .Err(.Policy { error: .BlobTooLarge })
+    }
+
+    let bytes: Vec<u8> = try {
+        s.store.read_blob(entry.oid)?
+    } catch {
+        git.Error.ObjectNotFound => {
+            return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            return .RetryPackReload { fallback_err: .IoError }
+        },
+        std.sys.IoError { .. } => return .Err(.IoError),
+        e => return .Err(map_git_error(e, false)),
+    }
+
+    .Ok { blob_oid: entry.oid, bytes: bytes }
+}
+
+/// Reads an immutable line excerpt strictly from committed object storage at `revision:path`.
+/// Never reads from the worktree or falls back to `HEAD`.
+/// Resolves `revision` once to an immutable `commit_oid`; any subsequent pack-reload retry reads
+/// strictly from that same `commit_oid`.
+pub fn GitSnapshotStore.read_pinned_excerpt(
+    mut s: GitSnapshotStore,
+    revision: str,
+    path: str,
+    start_line: u64,
+    end_line: u64,
+    max_bytes: u64,
+    max_lines: u64,
+) -> PinnedExcerpt needs { std.sys.Fs } fails { GitStoreError } {
+    let rev: str = try {
+        revctx.core.validate_revision_spec(revision)?
+    } catch {
+        error => fail .Policy { error: error },
+    }
+    let canonical_path: str = try {
+        revctx.core.validate_and_filter_path(path)?
+    } catch {
+        error => fail .Policy { error: error },
+    }
+
+    let resolved_pair: (git.Oid, git.Oid) = resolve_commit_with_retry(mut s, rev)?
+    let commit_oid: git.Oid = resolved_pair.0
+
+    let first: BlobLookupOutcome = lookup_blob_at_commit(mut s, commit_oid, canonical_path)
+    let resolved: BlobLookupOutcome = match first {
+        .RetryPackReload { fallback_err } => {
+            let reloaded: Result<(), GitStoreError> = try {
+                reload_object_store(mut s)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match reloaded {
+                .Ok(_) => match lookup_blob_at_commit(mut s, commit_oid, canonical_path) {
+                    .RetryPackReload { fallback_err: second_err } => .Err(second_err),
+                    other => other,
+                },
+                .Err(_) => .Err(fallback_err),
+            }
+        },
+        other => other,
+    }
+
+    let .Ok { blob_oid, bytes } = resolved else {
+        let .Err(err) = resolved else { fail .IoError }
+        fail err
+    }
+
+    let text: str = try {
+        revctx.core.check_blob_text_safety(bytes.view_of(), s.max_blob_bytes)?
+    } catch {
+        error => fail .Policy { error: error },
+    }
+
+    let ex: revctx.core.ExcerptSlice = try {
+        revctx.core.extract_line_excerpt(text, start_line, end_line, max_bytes, max_lines)?
+    } catch {
+        error => fail .Policy { error: error },
+    }
+
+    PinnedExcerpt {
+        resolved_oid: commit_oid.to_hex(),
+        blob_oid: blob_oid.to_hex(),
+        path: canonical_path,
+        start_line: ex.start_line,
+        end_line: ex.end_line,
+        total_lines: ex.total_lines,
+        excerpt: ex.excerpt,
+        byte_len: ex.byte_len,
+        truncated: ex.truncated,
+        source: "committed_snapshot_only",
+        worktree_status: "unknown",
+        hint: ex.hint,
+    }
+}

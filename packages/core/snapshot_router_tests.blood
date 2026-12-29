@@ -1,0 +1,77 @@
+/// Unit tests for `packages/core/snapshot_router.blood`.
+namespace revctx.core
+
+test "snapshot_router: caches strictly by full lowercase hex commit oid and path" {
+    let r: SnapshotRouter = SnapshotRouter.new(4u64)
+    let c1: str = "1111111111111111111111111111111111111111"
+    let c2: str = "2222222222222222222222222222222222222222"
+    let b1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let b2: str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+    // Non-full or uppercase hex OIDs are refused.
+    r.store_cached("HEAD", "src/lib.blood", b1)
+    r.store_cached("11111111", "src/lib.blood", b1)
+    r.store_cached("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "src/lib.blood", b1)
+    assert r.lookup_cached("HEAD", "src/lib.blood") is .None
+    assert r.lookup_cached("11111111", "src/lib.blood") is .None
+
+    r.store_cached(c1, "src/lib.blood", b1)
+    r.store_cached(c2, "src/lib.blood", b2)
+    assert r.lookup_cached(c1, "src/lib.blood") == .Some(b1.clone())
+    assert r.lookup_cached(c2, "src/lib.blood") == .Some(b2)
+    assert r.lookup_cached(c1, "other.blood") is .None
+
+    // SHA-256 (64 lowercase hex chars) also supported.
+    let s256: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    r.store_cached(s256, "README.md", b1)
+    assert r.lookup_cached(s256, "README.md") == .Some(b1)
+}
+
+test "snapshot_router: enforces FIFO eviction at max_entries" {
+    let r: SnapshotRouter = SnapshotRouter.new(2u64)
+    let c1: str = "1111111111111111111111111111111111111111"
+    let c2: str = "2222222222222222222222222222222222222222"
+    let c3: str = "3333333333333333333333333333333333333333"
+    let b1: str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    r.store_cached(c1, "a", b1)
+    r.store_cached(c2, "b", b1)
+    // Updating existing key must not evict c1.
+    r.store_cached(c1, "a", "cccccccccccccccccccccccccccccccccccccccc")
+    assert r.lookup_cached(c1, "a") == .Some("cccccccccccccccccccccccccccccccccccccccc")
+    assert r.lookup_cached(c2, "b") == .Some(b1.clone())
+
+    // Inserting c3 evicts c1 (oldest).
+    r.store_cached(c3, "c", b1)
+    assert r.lookup_cached(c1, "a") is .None
+    assert r.lookup_cached(c2, "b") == .Some(b1.clone())
+    assert r.lookup_cached(c3, "c") == .Some(b1)
+}
+
+test "snapshot_router: cancellation refuses publish and unknown requests fail" {
+    let r: SnapshotRouter = SnapshotRouter.new(4u64)
+    assert !r.cancel("missing")
+
+    let unknown_err: Option<RouterError> = try {
+        r.finish_publish("missing")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert unknown_err == .Some(RouterError.UnknownRequest)
+
+    r.begin("req-ok")
+    assert !r.is_cancelled("req-ok")
+    r.finish_publish("req-ok")?
+
+    r.begin("req-cancel")
+    assert r.cancel("req-cancel")
+    assert r.is_cancelled("req-cancel")
+    let cancel_err: Option<RouterError> = try {
+        r.finish_publish("req-cancel")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert cancel_err == .Some(RouterError.PublishCancelled)
+}

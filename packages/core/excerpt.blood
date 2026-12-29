@@ -1,0 +1,134 @@
+/// Byte-exact UTF-8-safe line excerpt slicing for `revctx.core`.
+namespace revctx.core
+
+/// One bounded, UTF-8-safe line slice from committed text.
+@derive(Eq, Show, std.Json)
+pub struct ExcerptSlice {
+    pub start_line: u64
+    pub end_line: u64
+    pub total_lines: u64
+    pub excerpt: str
+    pub byte_len: u64
+    pub truncated: bool
+    pub hint: str
+}
+
+/// Extracts 1-based inclusive lines `[start_line, end_line]` from `text`, preserving exact byte
+/// slices (CRLF and trailing newlines verbatim) while enforcing `max_lines` and `max_bytes`
+/// without splitting UTF-8 code points.
+pub fn extract_line_excerpt(
+    text: str,
+    start_line: u64,
+    end_line: u64,
+    max_bytes: u64,
+    max_lines: u64,
+) -> ExcerptSlice fails { PolicyError } {
+    if start_line < 1u64 || end_line < start_line || max_bytes < 1u64 || max_lines < 1u64 {
+        fail .InvalidLineRange
+    }
+
+    let n: u64 = text.len()
+    if n == 0u64 {
+        return ExcerptSlice {
+            start_line: start_line,
+            end_line: 0u64,
+            total_lines: 0u64,
+            excerpt: "",
+            byte_len: 0u64,
+            truncated: false,
+            hint: "empty_file",
+        }
+    }
+
+    // Index exact byte spans `[start, end)` per line, including trailing `\n` when present.
+    // A single trailing `\n` terminates the last line instead of opening an empty extra line.
+    let line_starts: Vec<u64> = []
+    let line_ends: Vec<u64> = []
+    let pos: u64 = 0u64
+    while pos < n {
+        let ls: u64 = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1u64
+        }
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1u64
+        }
+        line_starts.push(ls)
+        line_ends.push(pos)
+    }
+
+    let total_lines: u64 = line_starts.len()
+    if start_line > total_lines {
+        return ExcerptSlice {
+            start_line: start_line,
+            end_line: total_lines,
+            total_lines: total_lines,
+            excerpt: "",
+            byte_len: 0u64,
+            truncated: false,
+            hint: "start_line_past_eof",
+        }
+    }
+
+    let clamped_req_end: u64 = if end_line < total_lines { end_line } else { total_lines }
+    let line_span_offset: u64 = max_lines - 1u64
+    let max_end_by_lines: u64 = if start_line > std.u64.MAX - line_span_offset {
+        total_lines
+    } else {
+        start_line + line_span_offset
+    }
+
+    let eff_end: u64 = if max_end_by_lines < clamped_req_end {
+        max_end_by_lines
+    } else {
+        clamped_req_end
+    }
+    let truncated_lines: bool = eff_end < clamped_req_end
+
+    let byte_start: u64 = line_starts[start_line - 1u64]
+    let byte_end: u64 = line_ends[eff_end - 1u64]
+    let selected_len: u64 = byte_end - byte_start
+
+    if selected_len <= max_bytes {
+        let excerpt: str = text[byte_start..byte_end].clone()
+        return ExcerptSlice {
+            start_line: start_line,
+            end_line: eff_end,
+            total_lines: total_lines,
+            excerpt: excerpt.clone(),
+            byte_len: excerpt.len(),
+            truncated: truncated_lines,
+            hint: if truncated_lines { "truncated_max_lines" } else { "" },
+        }
+    }
+
+    // `max_bytes < selected_len`, so `byte_start + max_bytes < byte_end <= n` cannot overflow.
+    let cut: u64 = text.floor_char_boundary(byte_start + max_bytes)
+    let excerpt: str = text[byte_start..cut].clone()
+
+    let actual_end: u64 = if cut == byte_start {
+        start_line - 1u64
+    } else {
+        let found: u64 = start_line
+        let line_idx: u64 = start_line
+        while line_idx <= eff_end {
+            if line_starts[line_idx - 1u64] < cut {
+                found = line_idx
+            } else {
+                break
+            }
+            line_idx += 1u64
+        }
+        found
+    }
+
+    ExcerptSlice {
+        start_line: start_line,
+        end_line: actual_end,
+        total_lines: total_lines,
+        excerpt: excerpt.clone(),
+        byte_len: excerpt.len(),
+        truncated: true,
+        hint: "truncated_max_bytes",
+    }
+}

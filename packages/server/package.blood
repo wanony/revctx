@@ -1,0 +1,14 @@
+/// Read-only revision-pinned repository context MCP stdio server.
+/// Declares zero `.Net`, zero `.Process`, zero `pkg/otel`, zero `pkg/http`, and zero `pkg/tls`.
+Package {
+    name: "revctx.server"
+    entry: "revctx.server.main"
+    caps: [.Stdio, .Fs, .Env, .Clock]
+    deps: [
+        Dep { name: "revctx.core" },
+        Dep { name: "revctx.metrics" },
+        Dep { name: "revctx.gitstore", caps: [.Env, .Fs] },
+        Dep { name: "mcp", source: .Blood },
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] },
+    ]
+}

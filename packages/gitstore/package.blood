@@ -1,0 +1,13 @@
+/// Read-only immutable committed Git object reader over `pkg/git`.
+/// `caps` includes `.Env` solely for `pkg/git` -> `pkg/walk` manifest monotonicity.
+/// Production `caps` declares zero `.Net` and zero `.Process`; `test_caps` adds `.Process`
+/// solely for differential tests against system `git show` / `git rev-parse`.
+Package {
+    name: "revctx.gitstore"
+    caps: [.Env, .Fs]
+    test_caps: [.Env, .Fs, .Process]
+    deps: [
+        Dep { name: "revctx.core" },
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] },
+    ]
+}

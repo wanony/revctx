@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 590" width="1160" height="590" role="img" aria-labelledby="revctx-svg-title revctx-svg-desc">
+  <title id="revctx-svg-title">revctx — Revision-Pinned MCP Data Flow and Capability Boundaries</title>
+  <desc id="revctx-svg-desc">Architecture diagram showing an MCP client communicating over stdio JSON-RPC with the revctx Blood 0.0.24 server. Requests resolve to an immutable Git commit OID (retained across retries after pinning) and read strictly from .git/objects/ through pure zero-capability policy, slicing, and ranking logic, with zero working-tree reads and no fallback to HEAD. Optional allowlisted JSONL metrics emit only to stderr.</desc>
+  <defs>
+    <marker id="arrow-sky" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrow-emerald" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#34d399"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrow-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 2 L 8.5 5 L 1 8 z" fill="#94a3b8"/>
+    </marker>
+    <style>
+      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Self-contained dark slate card with transparent outer gutter for light & dark page readability -->
+  <rect x="8" y="8" width="1144" height="574" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="32" y="44" class="sans" font-size="19.5" font-weight="700" fill="#e6edf3" letter-spacing="-0.2">revctx — Revision-Pinned MCP Data Flow &amp; Capability Boundaries</text>
+  <text x="32" y="65" class="sans" font-size="11.5" fill="#94a3b8">Read-only committed Git objects (Blood 0.0.24 pre-alpha)  •  Zero .Net / Zero .Process in server  •  No HEAD or worktree fallback</text>
+  <rect x="962" y="28" width="166" height="28" rx="14" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="1045" y="46" text-anchor="middle" class="mono" font-size="11" font-weight="600" fill="#e6edf3">Apache-2.0 • v0.1.0</text>
+  <line x1="28" y1="82" x2="1132" y2="82" stroke="#21262d" stroke-width="1"/>
+
+  <!-- Left Column: MCP Client -->
+  <rect x="28" y="102" width="198" height="186" rx="12" fill="#102033" stroke="#38bdf8" stroke-width="1.5"/>
+  <text x="44" y="128" class="sans" font-size="13.5" font-weight="700" fill="#e6edf3">MCP Client</text>
+  <text x="44" y="146" class="mono" font-size="10" fill="#38bdf8">stdio JSON-RPC 2.0</text>
+  <line x1="44" y1="158" x2="210" y2="158" stroke="#1e3a5f" stroke-width="1"/>
+  <text x="44" y="177" class="sans" font-size="10.5" fill="#cbd5e1">Protocols supported:</text>
+  <text x="44" y="193" class="mono" font-size="10" fill="#94a3b8">2025-11-25 • 2026-07-28</text>
+  <text x="44" y="213" class="mono" font-size="9.8" fill="#94a3b8">CachePolicy: Private</text>
+  <text x="44" y="236" class="sans" font-size="10.5" fill="#cbd5e1">Read-only tools (2):</text>
+  <text x="44" y="254" class="mono" font-size="9.8" fill="#34d399">• read_pinned_excerpt</text>
+  <text x="44" y="270" class="mono" font-size="9.8" fill="#34d399">• search_pinned_context</text>
+
+  <!-- Left Column: Optional stderr Telemetry Sink -->
+  <rect x="28" y="408" width="198" height="100" rx="12" fill="#1c1912" stroke="#fbbf24" stroke-width="1.25" stroke-dasharray="5 3"/>
+  <text x="44" y="432" class="sans" font-size="12.5" font-weight="700" fill="#fbbf24">stderr Telemetry Sink</text>
+  <text x="44" y="449" class="mono" font-size="9.0" fill="#cbd5e1">optional (--telemetry-stderr)</text>
+  <text x="44" y="469" class="sans" font-size="10" fill="#94a3b8">12 allowlisted JSONL fields</text>
+  <text x="44" y="484" class="mono" font-size="9.5" fill="#94a3b8">W3C traceparent • no paths</text>
+  <text x="44" y="498" class="mono" font-size="9.5" fill="#94a3b8">no queries • no excerpts</text>
+
+  <!-- Arrows: Client <-> Server -->
+  <line x1="226" y1="164" x2="348" y2="164" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow-sky)"/>
+  <text x="280" y="156" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#38bdf8">stdin →</text>
+  <text x="280" y="179" text-anchor="middle" class="sans" font-size="9.5" fill="#94a3b8">rev, path/query, cap</text>
+
+  <line x1="350" y1="206" x2="228" y2="206" stroke="#34d399" stroke-width="2" marker-end="url(#arrow-emerald)"/>
+  <text x="280" y="222" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#34d399">← stdout</text>
+  <text x="280" y="236" text-anchor="middle" class="sans" font-size="9.5" fill="#94a3b8">full OIDs, lines, hint</text>
+
+  <line x1="350" y1="473" x2="228" y2="473" stroke="#fbbf24" stroke-width="1.75" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <text x="280" y="464" text-anchor="middle" class="mono" font-size="10" font-weight="600" fill="#fbbf24">← stderr</text>
+  <text x="280" y="489" text-anchor="middle" class="sans" font-size="9.5" fill="#94a3b8">JSONL metrics</text>
+
+  <!-- Center Container: revctx Server Process -->
+  <rect x="334" y="102" width="468" height="406" rx="14" fill="#11161d" stroke="#475569" stroke-width="1.4" stroke-dasharray="6 4"/>
+  <text x="352" y="122" class="mono" font-size="10.2" font-weight="700" fill="#e6edf3">revctx server  [caps: .Stdio .Fs .Env .Clock]  •  no .Net / no .Process</text>
+  <text x="352" y="136" class="sans" font-size="9.5" fill="#94a3b8">Transitive allow_ffi: true on git-&gt;diff &amp; git-&gt;walk (0 C sources, 0 libs)  —  NOT a security sandbox</text>
+
+  <!-- Box A: revctx.server -->
+  <rect x="350" y="148" width="436" height="72" rx="10" fill="#161b22" stroke="#38bdf8" stroke-width="1.25"/>
+  <text x="366" y="170" class="mono" font-size="12" font-weight="700" fill="#e6edf3">revctx.server</text>
+  <rect x="656" y="156" width="116" height="20" rx="10" fill="#102033" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="714" y="170" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#38bdf8">pkg/mcp + stdio</text>
+  <text x="366" y="191" class="sans" font-size="10.5" fill="#cbd5e1">LineFramer ≤ 256 KiB (ceiling 1 MiB) • strict schemas • SIGPIPE-safe stdout</text>
+  <text x="366" y="208" class="mono" font-size="9.5" fill="#94a3b8">SnapshotRouter (BTreeMap, 256 cap, (oid,path)) • post-cancel isolation</text>
+
+  <!-- Connectors A <-> B -->
+  <line x1="552" y1="220" x2="552" y2="236" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#arrow-slate)"/>
+  <line x1="584" y1="238" x2="584" y2="222" stroke="#34d399" stroke-width="1.4" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Box B: revctx.core -->
+  <rect x="350" y="238" width="436" height="102" rx="10" fill="#0f1e1b" stroke="#34d399" stroke-width="1.4"/>
+  <text x="366" y="260" class="mono" font-size="12" font-weight="700" fill="#e6edf3">revctx.core</text>
+  <rect x="692" y="246" width="80" height="20" rx="10" fill="#0f241f" stroke="#34d399" stroke-width="0.9"/>
+  <text x="732" y="260" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#34d399">caps: []</text>
+  <text x="366" y="282" class="sans" font-size="10.5" fill="#cbd5e1">• Default-deny filter: rejects .., .git, .env/keys, NUL/binary, PEM/tokens</text>
+  <text x="366" y="300" class="sans" font-size="10.5" fill="#cbd5e1">• Exact UTF-8 line slicing • floor_char_boundary truncation • CRLF preserved</text>
+  <text x="366" y="318" class="sans" font-size="10.5" fill="#cbd5e1">• Deterministic rank/dedupe/pack (pkg/fuzzy) • hard max_bytes / max_results</text>
+  <text x="366" y="333" class="mono" font-size="9.0" fill="#6ee7b7">Pure • no I/O, clock, or RNG (pkg/verify Model A in tests)</text>
+
+  <!-- Connectors B <-> C -->
+  <line x1="552" y1="340" x2="552" y2="358" stroke="#94a3b8" stroke-width="1.4" marker-end="url(#arrow-slate)"/>
+  <line x1="584" y1="360" x2="584" y2="342" stroke="#34d399" stroke-width="1.4" marker-end="url(#arrow-emerald)"/>
+
+  <!-- Box C: revctx.gitstore -->
+  <rect x="350" y="360" width="436" height="76" rx="10" fill="#161b22" stroke="#38bdf8" stroke-width="1.25"/>
+  <text x="366" y="382" class="mono" font-size="12" font-weight="700" fill="#e6edf3">revctx.gitstore</text>
+  <rect x="650" y="368" width="122" height="20" rx="10" fill="#102033" stroke="#38bdf8" stroke-width="0.9"/>
+  <text x="711" y="382" text-anchor="middle" class="mono" font-size="9.5" font-weight="600" fill="#38bdf8">caps: [.Env, .Fs]</text>
+  <text x="366" y="403" class="sans" font-size="10.2" fill="#cbd5e1">Full 40/64-char hex OID bypasses refs • no ref re-resolution after pinning</text>
+  <text x="366" y="421" class="sans" font-size="10" fill="#94a3b8">Root/objects containment • refuses alternates, symlinks, gitlinks, link/sdir, midx</text>
+
+  <!-- Box D: revctx.metrics -->
+  <rect x="350" y="452" width="436" height="42" rx="10" fill="#161b22" stroke="#fbbf24" stroke-width="1.15"/>
+  <text x="366" y="477" class="mono" font-size="11.5" font-weight="700" fill="#e6edf3">revctx.metrics</text>
+  <text x="480" y="477" class="sans" font-size="10" fill="#cbd5e1">std.log.SpanContext • 12-field JSONL</text>
+  <rect x="692" y="463" width="80" height="20" rx="10" fill="#0f241f" stroke="#34d399" stroke-width="0.9"/>
+  <text x="732" y="477" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#34d399">caps: []</text>
+
+  <!-- Right Column: Local Git Repository — Pinned .git/objects/ -->
+  <rect x="902" y="102" width="230" height="208" rx="12" fill="#0f241f" stroke="#34d399" stroke-width="1.6"/>
+  <text x="918" y="128" class="mono" font-size="12.5" font-weight="700" fill="#34d399">.git/objects/</text>
+  <text x="918" y="145" class="mono" font-size="9.8" font-weight="600" fill="#6ee7b7">IMMUTABLE • PINNED READ</text>
+  <line x1="918" y1="157" x2="1116" y2="157" stroke="#1f4d40" stroke-width="1"/>
+  <text x="918" y="177" class="mono" font-size="10" fill="#e6edf3">Commit OID → Tree → Blob</text>
+  <text x="918" y="196" class="sans" font-size="10.2" fill="#cbd5e1">• Loose &amp; .pack / .idx objects</text>
+  <text x="918" y="214" class="sans" font-size="10.2" fill="#cbd5e1">• Byte-exact vs git show</text>
+  <line x1="918" y1="227" x2="1116" y2="227" stroke="#1f4d40" stroke-width="1"/>
+  <text x="918" y="246" class="mono" font-size="9.7" fill="#fbbf24">Returned blob cap: 1 MiB</text>
+  <text x="918" y="262" class="sans" font-size="9.4" fill="#94a3b8">Pack-delta decode ceiling: 64 MiB*</text>
+  <text x="918" y="281" class="mono" font-size="9.5" fill="#cbd5e1">Walk: 64 MiB / 20k files</text>
+  <text x="918" y="296" class="mono" font-size="9.5" fill="#94a3b8">100k entries • 20k trees</text>
+
+  <!-- Right Column: Working Tree & HEAD (IGNORED) -->
+  <rect x="902" y="336" width="230" height="172" rx="12" fill="#241418" stroke="#f87171" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="918" y="362" class="sans" font-size="12.5" font-weight="700" fill="#f87171">Working Tree &amp; HEAD</text>
+  <text x="918" y="379" class="mono" font-size="9.0" font-weight="600" fill="#fca5a5">NO WORKTREE READ • NO FALLBACK</text>
+  <line x1="918" y1="391" x2="1116" y2="391" stroke="#4f222a" stroke-width="1"/>
+  <text x="918" y="411" class="sans" font-size="10.2" fill="#e2c6cb">• Dirty / staged or resurrected files</text>
+  <text x="918" y="429" class="sans" font-size="10.2" fill="#e2c6cb">• Branch switches / checkout</text>
+  <text x="918" y="447" class="sans" font-size="10.2" fill="#e2c6cb">• Implicit HEAD fallback on miss</text>
+  <line x1="918" y1="461" x2="1116" y2="461" stroke="#4f222a" stroke-width="1"/>
+  <text x="918" y="479" class="mono" font-size="8.9" fill="#fca5a5">source: "committed_snapshot_only"</text>
+  <text x="918" y="495" class="mono" font-size="8.9" fill="#94a3b8">worktree_status: "unknown"</text>
+
+  <!-- Connector: gitstore -> .git/objects/ (orthogonal, clean corridor) -->
+  <path d="M 786 384 L 844 384 Q 852 384 852 376 L 852 214 Q 852 206 860 206 L 900 206" fill="none" stroke="#34d399" stroke-width="2.1" marker-end="url(#arrow-emerald)"/>
+  <rect x="812" y="182" width="80" height="19" rx="9" fill="#0d1117" stroke="#34d399" stroke-width="0.9"/>
+  <text x="852" y="195" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#34d399">READ ONLY</text>
+
+  <!-- Blocked Connector: gitstore -X-> Working Tree & HEAD -->
+  <line x1="786" y1="422" x2="900" y2="422" stroke="#f87171" stroke-width="1.6" stroke-dasharray="4 4"/>
+  <rect x="801" y="411" width="96" height="22" rx="11" fill="#241418" stroke="#f87171" stroke-width="1.1"/>
+  <text x="849" y="425.5" text-anchor="middle" class="mono" font-size="8.8" font-weight="700" fill="#fca5a5">✕ NO FALLBACK</text>
+
+  <!-- Footer Legend -->
+  <line x1="28" y1="528" x2="1132" y2="528" stroke="#21262d" stroke-width="1"/>
+  <circle cx="38" cy="552" r="4.5" fill="#34d399"/>
+  <text x="49" y="556" class="sans" font-size="10.2" fill="#cbd5e1">Pure / pinned objects</text>
+  <circle cx="182" cy="552" r="4.5" fill="#38bdf8"/>
+  <text x="193" y="556" class="sans" font-size="10.2" fill="#cbd5e1">MCP stdio / Git read</text>
+  <circle cx="322" cy="552" r="4.5" fill="#fbbf24"/>
+  <text x="333" y="556" class="sans" font-size="10.2" fill="#cbd5e1">Budgets / stderr JSONL</text>
+  <circle cx="476" cy="552" r="4.5" fill="#f87171"/>
+  <text x="487" y="556" class="sans" font-size="10.2" fill="#cbd5e1">No fallback / refused</text>
+  <text x="1128" y="556" text-anchor="end" class="sans" font-size="9.6" fill="#94a3b8">*Locked pkg/git v0.0.24: private 64 MiB packs • macOS arm64 verified</text>
+</svg>

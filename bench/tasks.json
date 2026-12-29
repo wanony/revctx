@@ -1,0 +1,203 @@
+{
+  "schema_version": "revctx.bench.tasks.v1",
+  "frozen_before_benchmark": true,
+  "description": "20 historical commit retrieval tasks (8 dev / 12 holdout) across two pinned public OSS repositories (ephemeral shallow clones; zero vendored third-party code). Frozen prior to running or tuning revctx.",
+  "repos": [
+    {
+      "name": "git",
+      "url": "https://github.com/git/git.git",
+      "pinned_head": "b8df996a24bc06948c56486b388fbc1434fcb18b",
+      "tracked_files": 4882,
+      "clone_depth": 20
+    },
+    {
+      "name": "go",
+      "url": "https://github.com/golang/go.git",
+      "pinned_head": "40642cd90d6b4ae679e61c636f0f64c65f069e5a",
+      "tracked_files": 16825,
+      "clone_depth": 20
+    }
+  ],
+  "tasks": [
+    {
+      "id": "git-01",
+      "split": "dev",
+      "repo": "git",
+      "commit_oid": "22350f077f62d16c6589fd018c2b24059f1dfb9f",
+      "query": "debug ref iterator free",
+      "expected_paths": ["refs/debug.c"],
+      "rationale": "Locate wrapped ref iterator cleanup in debug ref backend"
+    },
+    {
+      "id": "git-02",
+      "split": "dev",
+      "repo": "git",
+      "commit_oid": "b0e6e33d3165cbc3b5d58667314b57384e0f8ebb",
+      "query": "clone dissociate repack work tree",
+      "expected_paths": ["builtin/clone.c"],
+      "rationale": "Locate repack child invocation for git clone --dissociate"
+    },
+    {
+      "id": "git-03",
+      "split": "dev",
+      "repo": "git",
+      "commit_oid": "9bfe3cb3817a4d92ecde556009204abb7e49f29d",
+      "query": "showUntrackedFiles worktree remove",
+      "expected_paths": ["builtin/worktree.c"],
+      "rationale": "Locate untracked files handling in worktree remove"
+    },
+    {
+      "id": "git-04",
+      "split": "dev",
+      "repo": "git",
+      "commit_oid": "4e3913cf7523dd3b5b5ec4cd4b7531c7eed6f98f",
+      "query": "word-diff buffer allocation",
+      "expected_paths": ["diff.c"],
+      "rationale": "Locate word-diff buffer allocation sizing"
+    },
+    {
+      "id": "git-05",
+      "split": "holdout",
+      "repo": "git",
+      "commit_oid": "dd04d41703ac8e9a514b5df8e8ecffe1b90a210f",
+      "query": "index.skipHash shared index",
+      "expected_paths": ["read-cache.c"],
+      "rationale": "Locate shared index hashing under index.skipHash"
+    },
+    {
+      "id": "git-06",
+      "split": "holdout",
+      "repo": "git",
+      "commit_oid": "b800499bf55724168eaa57c35ded3f82abe64b4a",
+      "query": "no-optional-locks refresh index diff",
+      "expected_paths": ["builtin/diff.c"],
+      "rationale": "Locate optional lock handling when diff refreshes index"
+    },
+    {
+      "id": "git-07",
+      "split": "holdout",
+      "repo": "git",
+      "commit_oid": "6d568f9d25bfcc2726934364ae997da99e3e9552",
+      "query": "CRLF pattern file ignore",
+      "expected_paths": ["dir.c"],
+      "rationale": "Locate CRLF empty-line handling in ignore pattern parsing"
+    },
+    {
+      "id": "git-08",
+      "split": "holdout",
+      "repo": "git",
+      "commit_oid": "40ccd291944bc33374b3ca90792e825780e89666",
+      "query": "write_ref_to_lockfile",
+      "expected_paths": ["refs/files-backend.c"],
+      "rationale": "Exact symbol lookup for lockfile ref writer"
+    },
+    {
+      "id": "git-09",
+      "split": "holdout",
+      "repo": "git",
+      "commit_oid": "f7823d37a5d647ef8f41ecdce5332e09e7ab2f71",
+      "query": "relative_url_gently",
+      "expected_paths": ["remote.c", "remote.h"],
+      "rationale": "Exact symbol lookup across source and header"
+    },
+    {
+      "id": "git-10",
+      "split": "holdout",
+      "repo": "git",
+      "commit_oid": "417f02c1d1db65e94639600578bbfc54bf4fa550",
+      "query": "delta-islands tree delta marks",
+      "expected_paths": ["delta-islands.c"],
+      "rationale": "Locate delta-islands tree mark traversal"
+    },
+    {
+      "id": "go-01",
+      "split": "dev",
+      "repo": "go",
+      "commit_oid": "9affd0ffedd88def8409d99a04ac54a53fec1dc1",
+      "query": "AIX ppc64 trampoline TOC",
+      "expected_paths": ["src/cmd/link/internal/ppc64/asm.go"],
+      "rationale": "Locate AIX ppc64 trampoline TOC entry assignment"
+    },
+    {
+      "id": "go-02",
+      "split": "dev",
+      "repo": "go",
+      "commit_oid": "916d32154486fd944a3ea34551b61323c3b5e7e7",
+      "query": "hall-of-shame linkname",
+      "expected_paths": ["src/runtime/linkname.go", "src/syscall/linkname_darwin.go"],
+      "rationale": "Locate exposed linkname annotations"
+    },
+    {
+      "id": "go-03",
+      "split": "dev",
+      "repo": "go",
+      "commit_oid": "83351be1259c40af6a6caa005340b384daead41c",
+      "query": "riscv masked instruction v0",
+      "expected_paths": ["src/cmd/internal/obj/riscv/obj.go"],
+      "rationale": "Locate RISC-V masked instruction v0 validation"
+    },
+    {
+      "id": "go-04",
+      "split": "dev",
+      "repo": "go",
+      "commit_oid": "2524b5b355e52b095c722cd60349bee39fb76367",
+      "query": "MarshalText netip zero value",
+      "expected_paths": ["src/net/netip/netip.go"],
+      "rationale": "Locate netip MarshalText zero-value handling"
+    },
+    {
+      "id": "go-05",
+      "split": "holdout",
+      "repo": "go",
+      "commit_oid": "e580d345730fd53d8e8a2c660a9b8b91a781632a",
+      "query": "pprof_memProfileInternal",
+      "expected_paths": ["src/runtime/mprof.go", "src/runtime/pprof/procmem.go"],
+      "rationale": "Exact symbol lookup for memory profile linkname"
+    },
+    {
+      "id": "go-06",
+      "split": "holdout",
+      "repo": "go",
+      "commit_oid": "df0f59a8713753c7e80ecba7e10e3c3c17d47958",
+      "query": "ACVP RSA sigGen KTS-IFC",
+      "expected_paths": ["src/crypto/internal/fips140test/acvp_fips140v1.28_test.go"],
+      "rationale": "Locate FIPS ACVP RSA test definitions"
+    },
+    {
+      "id": "go-07",
+      "split": "holdout",
+      "repo": "go",
+      "commit_oid": "d38af208ccbaac64f289d98be3ca171fe7cae539",
+      "query": "mips64 SUBVU shift",
+      "expected_paths": ["src/cmd/internal/obj/mips/asm0.go", "src/cmd/internal/obj/mips/obj0.go"],
+      "rationale": "Locate MIPS64 SUBVU instruction assembly"
+    },
+    {
+      "id": "go-08",
+      "split": "holdout",
+      "repo": "go",
+      "commit_oid": "e97d8610e06d0165ae7cabb8019d9c1383c3caee",
+      "query": "LoweredZero LoweredMove mips",
+      "expected_paths": ["src/cmd/compile/internal/mips/ssa.go", "src/cmd/compile/internal/mips64/ssa.go"],
+      "rationale": "Locate MIPS SSA zero/move lowering"
+    },
+    {
+      "id": "go-09",
+      "split": "holdout",
+      "repo": "go",
+      "commit_oid": "064367fc155b98a87caf3d7b2c421e8caf0519c2",
+      "query": "cgo documentation",
+      "expected_paths": ["src/cmd/cgo/doc.go"],
+      "rationale": "Locate cgo package documentation"
+    },
+    {
+      "id": "go-10",
+      "split": "holdout",
+      "repo": "go",
+      "commit_oid": "e4ef5a2941fbe65c5157153d13fd6fcc334d6ed0",
+      "query": "purego sanitizer sigaction",
+      "expected_paths": ["src/runtime/cgo/sigaction.go", "src/runtime/cgo/gcc_linux_sigaction.c"],
+      "rationale": "Locate pure-Go cgo sanitizer sigaction handling"
+    }
+  ]
+}

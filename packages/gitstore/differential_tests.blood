@@ -1,0 +1,208 @@
+/// Differential tests verifying `GitSnapshotStore` byte-for-byte against system `git show`
+/// and `git rev-parse`, plus explicit typed refusals for symlinks, gitlinks, multi-pack-index,
+/// reftable, split-index (`link`), and sparse-index (`sdir`).
+/// Uses `std.sys.Process` solely within `test_caps`.
+namespace revctx.gitstore
+
+priv fn dt_git_env() -> Vec<str> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Revctx Diff",
+        "GIT_AUTHOR_EMAIL=diff@example.invalid",
+        "GIT_COMMITTER_NAME=Revctx Diff",
+        "GIT_COMMITTER_EMAIL=diff@example.invalid",
+    ]
+}
+
+priv fn dt_git(dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    cmd.env = .Some(dt_git_env())
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out: std.sys.Output = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn dt_init_repo(dir: str) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = dt_git(dir, ["init", "-b", "main"])?
+    let _ = dt_git(dir, ["config", "core.autocrlf", "false"])?
+    let _ = dt_git(dir, ["config", "commit.gpgsign", "false"])?
+}
+
+priv fn dt_expect_open_err(path: str) -> Option<GitStoreError> needs { std.sys.Fs } {
+    try {
+        let _ = GitSnapshotStore.open(path, 65_536u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn dt_expect_read_err(
+    mut s: GitSnapshotStore,
+    rev: str,
+    path: str,
+) -> Option<GitStoreError> needs { std.sys.Fs } {
+    try {
+        let _ = s.read_pinned_excerpt(rev, path, 1u64, 100u64, 65_536u64, 100u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn dt_assert_matches_git_show(
+    mut s: GitSnapshotStore,
+    root: str,
+    rev: str,
+    rel_path: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, std.sys.Nonzero, GitStoreError } {
+    let expected_oid: str = dt_git(root, ["rev-parse", rev.clone()])?.trim()
+    let expected_blob: str = dt_git(root, ["rev-parse", "${expected_oid}:${rel_path}"])?.trim()
+    let expected_body: str = dt_git(root, ["show", "${expected_oid}:${rel_path}"])?
+
+    let got: PinnedExcerpt = s.read_pinned_excerpt(rev, rel_path, 1u64, 200u64, 65_536u64, 200u64)?
+    assert got.resolved_oid == expected_oid
+    assert got.blob_oid == expected_blob
+    assert got.path == rel_path
+    assert got.excerpt == expected_body
+    assert got.byte_len == expected_body.len()
+    assert got.source == "committed_snapshot_only"
+    assert got.worktree_status == "unknown"
+}
+
+priv fn dt_has_ext_file(dir: str, suffix: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return false }
+    let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.name.ends_with(suffix) { return true }
+    }
+    false
+}
+
+test "git_object_differential_vs_git_show: loose, packed, renamed, and detached dirty worktree" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-dt-diff-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    dt_init_repo(root)?
+
+    std.sys.Fs.make_dir_all(td.join("src")?)?
+    let pricing_path: str = td.join("src/pricing.ts")?
+    let old_path: str = td.join("src/old_name.ts")?
+    let new_path: str = td.join("src/new_name.ts")?
+
+    let pricing_a: str = "// Commit A\nexport const fee = 150;\n// UTF-8 check: cafe\n"
+    let renamed_body: str = "export function legacyRate(): number {\n  return 0.045;\n}\n"
+    std.sys.write_text(pricing_path, pricing_a)?
+    std.sys.write_text(old_path, renamed_body)?
+    let _ = dt_git(root, ["add", "src/pricing.ts", "src/old_name.ts"])?
+    let _ = dt_git(root, ["commit", "-m", "commit A"])?
+    let rev_a: str = dt_git(root, ["rev-parse", "HEAD"])?.trim()
+
+    let store: GitSnapshotStore = GitSnapshotStore.open(root, 65_536u64)?
+
+    // 1. Loose objects match `git show` and `git rev-parse` byte-for-byte.
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/pricing.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/old_name.ts")?
+
+    // 2. Rename file across commits (`git mv`) and update pricing.ts in Commit B.
+    let pricing_b: str = "// Commit B\nexport const fee = 200;\n"
+    std.sys.write_text(pricing_path, pricing_b)?
+    let _ = dt_git(root, ["mv", "src/old_name.ts", "src/new_name.ts"])?
+    let _ = dt_git(root, ["add", "src/pricing.ts"])?
+    let _ = dt_git(root, ["commit", "-m", "commit B"])?
+    let rev_b: str = dt_git(root, ["rev-parse", "HEAD"])?.trim()
+
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/old_name.ts")?
+    assert dt_expect_read_err(mut store, rev_a, "src/new_name.ts") == .Some(GitStoreError.PathNotFound)
+    dt_assert_matches_git_show(mut store, root, rev_b, "src/new_name.ts")?
+    assert dt_expect_read_err(mut store, rev_b, "src/old_name.ts") == .Some(GitStoreError.PathNotFound)
+    dt_assert_matches_git_show(mut store, root, rev_b, "src/pricing.ts")?
+
+    // 3. Detached HEAD at A + conflicting staged and unstaged dirty edits.
+    let _ = dt_git(root, ["checkout", "--detach", rev_a.clone()])?
+    std.sys.write_text(pricing_path, "// STAGED_DIRTY\n")?
+    let _ = dt_git(root, ["add", "src/pricing.ts"])?
+    std.sys.write_text(pricing_path, "// UNSTAGED_DIRTY\n")?
+    std.sys.write_text(new_path, "// FAKE_NEW_IN_WORKTREE\n")?
+
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/pricing.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_b, "src/pricing.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/old_name.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_b, "src/new_name.ts")?
+    assert dt_expect_read_err(mut store, rev_a, "src/new_name.ts") == .Some(GitStoreError.PathNotFound)
+
+    // 4. Aggressive packfile GC: verify `.pack` and `.idx` exist and reads match `git show`.
+    let _ = dt_git(root, ["gc", "--aggressive", "--prune=now"])?
+    let pack_dir: str = td.join(".git/objects/pack")?
+    assert dt_has_ext_file(pack_dir, ".pack")?
+    assert dt_has_ext_file(pack_dir, ".idx")?
+
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/pricing.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_b, "src/pricing.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_a, "src/old_name.ts")?
+    dt_assert_matches_git_show(mut store, root, rev_b, "src/new_name.ts")?
+    }
+}
+
+test "git_object_differential_vs_git_show: refuses symlink, gitlink, multi-pack-index, reftable, link, and sdir" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    // Part A: symlink, gitlink, multi-pack-index, reftable, and split-index (`link`).
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-dt-refuse-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    dt_init_repo(root)?
+
+    std.sys.write_text(td.join("file.txt")?, "clean\n")?
+    let _ = dt_git(root, ["add", "file.txt"])?
+    let blob_oid: str = dt_git(root, ["rev-parse", ":file.txt"])?.trim()
+    let _ = dt_git(root, ["update-index", "--add", "--cacheinfo", "120000,${blob_oid},sym_link"])?
+    let dummy_gitlink: str = "1111111111111111111111111111111111111111"
+    let _ = dt_git(root, ["update-index", "--add", "--cacheinfo", "160000,${dummy_gitlink},submod"])?
+    let _ = dt_git(root, ["commit", "-m", "special entries"])?
+    let rev: str = dt_git(root, ["rev-parse", "HEAD"])?.trim()
+
+    let s: GitSnapshotStore = GitSnapshotStore.open(root, 65_536u64)?
+    assert dt_expect_read_err(mut s, rev, "sym_link") == .Some(GitStoreError.SymlinkRefused)
+    assert dt_expect_read_err(mut s, rev, "submod") == .Some(GitStoreError.SubmoduleRefused)
+
+    // multi-pack-index refusal.
+    let pack_dir: str = td.join(".git/objects/pack")?
+    std.sys.Fs.make_dir_all(pack_dir)?
+    let midx_path: str = td.join(".git/objects/pack/multi-pack-index")?
+    std.sys.write_text(midx_path, "MIDX")?
+    assert dt_expect_open_err(root) == .Some(GitStoreError.UnsupportedExtension { name: "multi-pack-index" })
+    std.sys.Fs.remove(midx_path)?
+
+    // reftable refusal.
+    let reftable_dir: str = td.join(".git/reftable")?
+    std.sys.Fs.make_dir_all(reftable_dir)?
+    assert dt_expect_open_err(root) == .Some(GitStoreError.UnsupportedExtension { name: "reftable" })
+    std.sys.Fs.remove_tree(reftable_dir)?
+
+    // Split-index (`link` extension) produced by real git.
+    let _ = dt_git(root, ["update-index", "--split-index"])?
+    assert dt_expect_open_err(root) == .Some(GitStoreError.UnsupportedExtension { name: "link" })
+
+    // Part B: Sparse-index (`sdir` extension) produced by real git.
+    let td_sparse: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-dt-sparse-")?
+    defer std.r#test.TempDir.close_quiet(move td_sparse)
+    let sparse_root: str = td_sparse.path()
+    dt_init_repo(sparse_root)?
+    std.sys.Fs.make_dir_all(td_sparse.join("a")?)?
+    std.sys.Fs.make_dir_all(td_sparse.join("b")?)?
+    std.sys.write_text(td_sparse.join("a/one.txt")?, "one\n")?
+    std.sys.write_text(td_sparse.join("b/two.txt")?, "two\n")?
+    let _ = dt_git(sparse_root, ["add", "-A"])?
+    let _ = dt_git(sparse_root, ["commit", "-m", "sparse base"])?
+    let _ = dt_git(sparse_root, ["sparse-checkout", "init", "--cone"])?
+    let _ = dt_git(sparse_root, ["config", "index.sparse", "true"])?
+    let _ = dt_git(sparse_root, ["sparse-checkout", "set", "a"])?
+    assert dt_expect_open_err(sparse_root) == .Some(GitStoreError.UnsupportedExtension { name: "sdir" })
+    }
+}

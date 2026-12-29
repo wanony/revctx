@@ -1,0 +1,5 @@
+/// Pure allowlisted structured telemetry encoder (`caps: []`).
+Package {
+    name: "revctx.metrics"
+    caps: []
+}

@@ -1,0 +1,297 @@
+/// Integration and refusal tests for `packages/gitstore/store.blood`.
+/// Uses `std.sys.Process` solely within `test_caps`.
+namespace revctx.gitstore
+
+priv fn gs_git_env() -> Vec<str> needs { std.sys.Env } {
+    let path_v: str = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    [
+        "PATH=${path_v}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Revctx Test",
+        "GIT_AUTHOR_EMAIL=test@example.invalid",
+        "GIT_COMMITTER_NAME=Revctx Test",
+        "GIT_COMMITTER_EMAIL=test@example.invalid",
+    ]
+}
+
+priv fn gs_git(dir: str, args: Vec<str>) -> str needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    cmd.env = .Some(gs_git_env())
+    for a in args { std.sys.arg(mut cmd, a) }
+    let out: std.sys.Output = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+priv fn expect_open_err(path: str) -> Option<GitStoreError> needs { std.sys.Fs } {
+    try {
+        let _ = GitSnapshotStore.open(path, 65_536u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn expect_read_err(
+    mut s: GitSnapshotStore,
+    rev: str,
+    path: str,
+) -> Option<GitStoreError> needs { std.sys.Fs } {
+    try {
+        let _ = s.read_pinned_excerpt(rev, path, 1u64, 50u64, 65_536u64, 50u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn gs_init_repo(dir: str) needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = gs_git(dir, ["init", "-b", "main"])?
+    let _ = gs_git(dir, ["config", "core.autocrlf", "false"])?
+}
+
+test "gitstore: loose, packed after gc, deleted/dirty worktree, and checkout stability" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-gs-main-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    gs_init_repo(root)?
+
+    let f_path: str = td.join("src/hello.txt")?
+    std.sys.Fs.make_dir_all(td.join("src")?)?
+    let v1: str = "line1\nline2\nline3\n"
+    std.sys.write_text(f_path, v1)?
+    let _ = gs_git(root, ["add", "src/hello.txt"])?
+    let _ = gs_git(root, ["commit", "-m", "v1"])?
+    let c1: str = gs_git(root, ["rev-parse", "HEAD"])?.trim()
+    let b1: str = gs_git(root, ["rev-parse", "${c1}:src/hello.txt"])?.trim()
+
+    let s: GitSnapshotStore = GitSnapshotStore.open(root, 65_536u64)?
+
+    // Read loose object at c1 and match `git show` byte-for-byte.
+    let expected_v1: str = gs_git(root, ["show", "${c1}:src/hello.txt"])?
+    let ex1: PinnedExcerpt = s.read_pinned_excerpt(c1, "src/hello.txt", 1u64, 10u64, 1024u64, 10u64)?
+    assert ex1.resolved_oid == c1
+    assert ex1.blob_oid == b1
+    assert ex1.excerpt == expected_v1
+    assert ex1.byte_len == expected_v1.len()
+    assert ex1.source == "committed_snapshot_only"
+    assert ex1.worktree_status == "unknown"
+
+    // Modify and commit on a new branch, then delete + dirty file in worktree.
+    let _ = gs_git(root, ["checkout", "-b", "other"])?
+    std.sys.write_text(f_path, "changed-v2\n")?
+    let _ = gs_git(root, ["add", "src/hello.txt"])?
+    let _ = gs_git(root, ["commit", "-m", "v2"])?
+    std.sys.Fs.remove(f_path)?
+
+    // Pinned read to c1 must still return exact v1 even after checkout + worktree deletion.
+    let ex_after_del: PinnedExcerpt = s.read_pinned_excerpt(c1, "src/hello.txt", 1u64, 10u64, 1024u64, 10u64)?
+    assert ex_after_del.resolved_oid == c1
+    assert ex_after_del.blob_oid == b1
+    assert ex_after_del.excerpt == v1
+
+    // Run `git gc` after store was already opened; pack reload must resolve c1 transparently.
+    let _ = gs_git(root, ["gc", "--aggressive", "--prune=now"])?
+    let ex_packed: PinnedExcerpt = s.read_pinned_excerpt(c1, "src/hello.txt", 1u64, 10u64, 1024u64, 10u64)?
+    assert ex_packed.resolved_oid == c1
+    assert ex_packed.blob_oid == b1
+    assert ex_packed.excerpt == v1
+
+    // Dirty uncommitted edit must never leak into committed snapshot read.
+    std.sys.write_text(f_path, "DIRTY_WORKTREE_VALUE\n")?
+    let ex_dirty: PinnedExcerpt = s.read_pinned_excerpt("HEAD", "src/hello.txt", 1u64, 10u64, 1024u64, 10u64)?
+    assert ex_dirty.excerpt == "changed-v2\n"
+    assert !ex_dirty.excerpt.contains("DIRTY_WORKTREE_VALUE")
+    }
+}
+
+test "gitstore: rejects parent repo walk-up, symlink, gitlink, multi-pack-index, and reftable" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-gs-refuse-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    gs_init_repo(root)?
+
+    let sub: str = td.join("nested")?
+    std.sys.Fs.make_dir_all(sub)?
+    assert expect_open_err(sub) == .Some(GitStoreError.RepoRootMismatch)
+
+    // Create a commit with a regular file, a symlink (mode 120000), and a gitlink (mode 160000).
+    let file_p: str = td.join("note.txt")?
+    std.sys.write_text(file_p, "ok\n")?
+    let _ = gs_git(root, ["add", "note.txt"])?
+    let sym_oid: str = gs_git(root, ["rev-parse", ":note.txt"])?.trim()
+    let _ = gs_git(root, ["update-index", "--add", "--cacheinfo", "120000,${sym_oid},link.txt"])?
+    let dummy_commit: str = "1111111111111111111111111111111111111111"
+    let _ = gs_git(root, ["update-index", "--add", "--cacheinfo", "160000,${dummy_commit},submod"])?
+    let _ = gs_git(root, ["commit", "-m", "special entries"])?
+    let c: str = gs_git(root, ["rev-parse", "HEAD"])?.trim()
+
+    let s: GitSnapshotStore = GitSnapshotStore.open(root, 65_536u64)?
+    assert expect_read_err(mut s, c, "link.txt") == .Some(GitStoreError.SymlinkRefused)
+    assert expect_read_err(mut s, c, "submod") == .Some(GitStoreError.SubmoduleRefused)
+    assert expect_read_err(mut s, c, "missing.txt") == .Some(GitStoreError.PathNotFound)
+    assert expect_read_err(mut s, "${c}:note.txt", "note.txt") == .Some(GitStoreError.Policy { error: revctx.core.PolicyError.InvalidRevision })
+    assert expect_read_err(mut s, c, ".env") == .Some(GitStoreError.Policy { error: revctx.core.PolicyError.SensitivePath })
+
+    // multi-pack-index marker triggers fail-closed refusal.
+    let midx_dir: str = td.join(".git/objects/pack")?
+    std.sys.Fs.make_dir_all(midx_dir)?
+    let midx_path: str = td.join(".git/objects/pack/multi-pack-index")?
+    std.sys.write_text(midx_path, "MIDX")?
+    assert expect_open_err(root) == .Some(GitStoreError.UnsupportedExtension { name: "multi-pack-index" })
+    std.sys.Fs.remove(midx_path)?
+
+    // reftable marker triggers fail-closed refusal.
+    let reftable_dir: str = td.join(".git/reftable")?
+    std.sys.Fs.make_dir_all(reftable_dir)?
+    assert expect_open_err(root) == .Some(GitStoreError.UnsupportedExtension { name: "reftable" })
+    }
+}
+
+test "gitstore: oversized blob fails with BlobTooLarge policy error and sanitized messages" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-gs-size-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    gs_init_repo(root)?
+
+    let ok_p: str = td.join("ok.txt")?
+    std.sys.write_text(ok_p, "ok\n")?
+    let p: str = td.join("big.txt")?
+    std.sys.write_text(p, "0123456789abcdef")?
+    let _ = gs_git(root, ["add", "ok.txt", "big.txt"])?
+    let _ = gs_git(root, ["commit", "-m", "ok and big"])?
+
+    // Loose objects: commit/tree decoding must succeed and ok.txt must read cleanly while big.txt fails BlobTooLarge.
+    let s: GitSnapshotStore = GitSnapshotStore.open(root, 8u64)?
+    let ok_ex: PinnedExcerpt = s.read_pinned_excerpt("HEAD", "ok.txt", 1u64, 10u64, 4096u64, 50u64)?
+    assert ok_ex.excerpt == "ok\n"
+    assert expect_read_err(mut s, "HEAD", "big.txt") == .Some(GitStoreError.Policy { error: revctx.core.PolicyError.BlobTooLarge })
+
+    // Packed objects after git gc: same returned-blob bound enforcement.
+    let _ = gs_git(root, ["gc", "--aggressive", "--prune=now"])?
+    let sp: GitSnapshotStore = GitSnapshotStore.open(root, 8u64)?
+    let ok_packed: PinnedExcerpt = sp.read_pinned_excerpt("HEAD", "ok.txt", 1u64, 10u64, 4096u64, 50u64)?
+    assert ok_packed.excerpt == "ok\n"
+    assert expect_read_err(mut sp, "HEAD", "big.txt") == .Some(GitStoreError.Policy { error: revctx.core.PolicyError.BlobTooLarge })
+    assert !GitStoreError.IoError.message().contains("/")
+    assert !GitStoreError.NotARepo.message().contains("/")
+    }
+}
+
+test "gitstore: full commit OID bypasses same-named ref shadowing (B1)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-gs-oidref-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let root: str = td.path()
+    gs_init_repo(root)?
+
+    let p: str = td.join("file.txt")?
+    std.sys.write_text(p, "commit-A-token\n")?
+    let _ = gs_git(root, ["add", "file.txt"])?
+    let _ = gs_git(root, ["commit", "-m", "commit A"])?
+    let oid_a: str = gs_git(root, ["rev-parse", "HEAD"])?.trim()
+
+    std.sys.write_text(p, "commit-B-shadow\n")?
+    let _ = gs_git(root, ["add", "file.txt"])?
+    let _ = gs_git(root, ["commit", "-m", "commit B"])?
+    let oid_b: str = gs_git(root, ["rev-parse", "HEAD"])?.trim()
+
+    // Plant a tag literally named after oid_a pointing to oid_b.
+    let _ = gs_git(root, ["tag", oid_a.clone(), oid_b])?
+
+    let s: GitSnapshotStore = GitSnapshotStore.open(root, 65_536u64)?
+    let ex: PinnedExcerpt = s.read_pinned_excerpt(oid_a, "file.txt", 1u64, 10u64, 4096u64, 50u64)?
+    assert ex.resolved_oid == oid_a
+    assert ex.excerpt == "commit-A-token\n"
+
+    let sr: PinnedSearchResult = s.search_pinned_context(oid_a, "commit-A-token", 4096u64, 5u64, ScanLimits.default())?
+    assert sr.resolved_oid == oid_a
+    assert sr.items.len() == 1
+    assert sr.items[0].excerpt == "commit-A-token\n"
+    }
+}
+
+test "gitstore: rejects objects/info/alternates and external .git symlink escape (B2) and entry cap (H4)" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+    let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("revctx-gs-contain-")?
+    defer std.r#test.TempDir.close_quiet(move td)
+    let repo_a: str = td.join("repo_a")?
+    let repo_b: str = td.join("repo_b")?
+    std.sys.Fs.make_dir_all(repo_a)?
+    std.sys.Fs.make_dir_all(repo_b)?
+    gs_init_repo(repo_a)?
+    gs_init_repo(repo_b)?
+
+    let a_file: str = td.join("repo_a/one.txt")?
+    let a_file2: str = td.join("repo_a/two.txt")?
+    let a_file3: str = td.join("repo_a/three.txt")?
+    std.sys.write_text(a_file, "needle alpha\n")?
+    std.sys.write_text(a_file2, "needle beta\n")?
+    std.sys.write_text(a_file3, "needle gamma\n")?
+    let _ = gs_git(repo_a, ["add", "one.txt", "two.txt", "three.txt"])?
+    let _ = gs_git(repo_a, ["commit", "-m", "init a"])?
+
+    // H4: entry traversal cap stops cleanly and sets truncated=true.
+    let s_ok: GitSnapshotStore = GitSnapshotStore.open(repo_a, 65_536u64)?
+    let lim: ScanLimits = ScanLimits { max_entries_visited: 2u64 }
+    let capped: PinnedSearchResult = s_ok.search_pinned_context("HEAD", "needle", 4096u64, 5u64, lim)?
+    assert capped.truncated
+    assert capped.files_scanned <= 2u64
+
+    // B2a: objects/info/alternates refused fail-closed.
+    let alt_dir: str = td.join("repo_a/.git/objects/info")?
+    std.sys.Fs.make_dir_all(alt_dir)?
+    let alt_file: str = td.join("repo_a/.git/objects/info/alternates")?
+    std.sys.write_text(alt_file, "${repo_b}/.git/objects\n")?
+    assert expect_open_err(repo_a) == .Some(GitStoreError.UnsupportedExtension { name: "alternates" })
+    std.sys.Fs.remove(alt_file)?
+
+    // B2b: external .git symlink escaping repo_root refused fail-closed.
+    let esc_repo: str = td.join("esc_repo")?
+    std.sys.Fs.make_dir_all(esc_repo)?
+    let ln_cmd: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut ln_cmd, "-s")
+    std.sys.arg(mut ln_cmd, "${repo_b}/.git")
+    std.sys.arg(mut ln_cmd, "${esc_repo}/.git")
+    let _ = std.sys.Process.run(ln_cmd)?
+    assert expect_open_err(esc_repo) == .Some(GitStoreError.RepoRootMismatch)
+
+    // B2c: descendant objects/pack symlink escaping repo_root refused fail-closed.
+    let ext_pack: str = td.join("ext_pack")?
+    std.sys.Fs.make_dir_all(ext_pack)?
+    let pack_link_repo: str = td.join("pack_link_repo")?
+    std.sys.Fs.make_dir_all(pack_link_repo)?
+    gs_init_repo(pack_link_repo)?
+    let old_pack: str = td.join("pack_link_repo/.git/objects/pack")?
+    let rm_pack: std.sys.Command = std.sys.command("rm")
+    std.sys.arg(mut rm_pack, "-rf")
+    std.sys.arg(mut rm_pack, old_pack)
+    let _ = std.sys.Process.run(rm_pack)?
+    let ln_pack: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut ln_pack, "-s")
+    std.sys.arg(mut ln_pack, ext_pack)
+    std.sys.arg(mut ln_pack, old_pack)
+    let _ = std.sys.Process.run(ln_pack)?
+    assert expect_open_err(pack_link_repo) == .Some(GitStoreError.RepoRootMismatch)
+
+    // B2d: descendant loose fan-out directory symlink escaping repo_root refused fail-closed.
+    // Use a fresh empty repo so `objects/ab` can never collide with an existing commit OID.
+    let ext_fan: str = td.join("ext_fan")?
+    std.sys.Fs.make_dir_all(ext_fan)?
+    let fan_link_repo: str = td.join("fan_link_repo")?
+    std.sys.Fs.make_dir_all(fan_link_repo)?
+    gs_init_repo(fan_link_repo)?
+    let fan_link: str = td.join("fan_link_repo/.git/objects/ab")?
+    let ln_fan: std.sys.Command = std.sys.command("ln")
+    std.sys.arg(mut ln_fan, "-s")
+    std.sys.arg(mut ln_fan, ext_fan)
+    std.sys.arg(mut ln_fan, fan_link)
+    let _ = std.sys.Process.run(ln_fan)?
+    assert expect_open_err(fan_link_repo) == .Some(GitStoreError.RepoRootMismatch)
+    }
+}

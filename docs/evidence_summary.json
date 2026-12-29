@@ -1,0 +1,147 @@
+{
+  "schema_version": "revctx.evidence.v1",
+  "repo": "revctx",
+  "license": "Apache-2.0",
+  "publication_status": "local_public_release_candidate",
+  "public_push_approved": false,
+  "snapshot_mode": "isolated_fresh_single_commit_public_rc",
+  "git_history": "single_root_commit_wanony_only",
+  "authorship_note": "AI-agent-assisted prototype; pure core exercise documented in docs/core_exercise.md",
+  "pre_registered_tasks_file": "bench/tasks.json",
+  "review_status": "prior_source_review_approve_with_fixes_followed_by_three_non_blocking_fixes_applied",
+  "non_blocking_fixes_applied": [
+    "B2d uses a fresh empty repo for objects/ab symlink escape test to avoid 1-in-256 commit OID collision",
+    "benchmark.ts validates cold response resolved_oid === task.commit_oid",
+    "mcp_client.ts resolves close promise on child 'close' event for full stdio drainage"
+  ],
+  "toolchain": {
+    "blood": "blood 0.0.24 (store vintage #e480e909)",
+    "upstream_blood_commit": "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a",
+    "upstream_blood_ref": "refs/tags/v0.0.24",
+    "git": "git version 2.55.0",
+    "node": "v24.18.0"
+  },
+  "host": {
+    "os": "macOS 27.3 (26C62)",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M1 Pro (8 cores)",
+    "memory_gib": 16
+  },
+  "reproducible_commands": [
+    "blood check && blood test --show-output && blood lint && blood build revctx.server.main -o bin/revctx",
+    "node harness/src/test_milestone1.ts",
+    "node harness/src/test_security_and_interop.ts",
+    "REVCTX_BIN=bin/revctx node harness/src/benchmark.ts --bench-dir <BENCH_DIR> --out-dir docs",
+    "node harness/src/capture_demo.ts --bin bin/revctx --results docs/benchmark_results.json --out-dir docs/screenshots"
+  ],
+  "test_suites": {
+    "blood_check": { "status": "pass", "errors": 0 },
+    "blood_test": {
+      "status": "pass",
+      "executed": 38,
+      "passed": 38,
+      "failed": 0,
+      "skipped": 0,
+      "refused": 0,
+      "highlights": [
+        "snapshot_model_conformance (pkg/verify Proved over modeled router state space + real SnapshotRouter try_conform + 4/4 SUT mutants + 4/4 model mutants caught)",
+        "git_object_differential_vs_git_show (loose, packed, rename, detached HEAD dirty, symlink/gitlink/midx/reftable/link/sdir refusals)",
+        "full commit OID bypasses same-named ref shadowing (B1)",
+        "rejects objects/info/alternates and external .git symlink escape (B2) and entry traversal cap (H4)",
+        "trailing spaces/dots sensitive-path filter + bounded PEM window + truncated top-hit effective end_line (H1/H4)"
+      ]
+    },
+    "blood_lint": { "status": "pass", "findings": 0 },
+    "pinned_revision_survives_checkout_and_dirty_edit": {
+      "status": "pass",
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0
+    },
+    "hostile_fixture_security_and_canary_suite": {
+      "status": "pass",
+      "checks": 28,
+      "failed": 0
+    },
+    "capability_and_ffi_manifest_audit": {
+      "status": "pass",
+      "checks": 46,
+      "failed": 0
+    },
+    "mcp_two_client_interop_and_cancel_isolation": {
+      "status": "pass",
+      "checks": 5,
+      "failed": 0,
+      "clients": ["node-ts-2025-11-25", "python3-2026-07-28"]
+    },
+    "telemetry_privacy_and_traceparent_contract": {
+      "status": "pass",
+      "checks": 32,
+      "failed": 0
+    }
+  },
+  "capability_audit": {
+    "revctx_core_caps": [],
+    "revctx_metrics_caps": [],
+    "revctx_gitstore_caps": [".Env", ".Fs"],
+    "revctx_gitstore_test_caps": [".Env", ".Fs", ".Process"],
+    "revctx_server_caps": [".Stdio", ".Fs", ".Env", ".Clock"],
+    "production_net_cap": false,
+    "production_process_cap": false,
+    "excluded_packages": ["pkg/otel", "pkg/http", "pkg/tls", "pkg/watch", "pkg/tree_sitter"],
+    "transitive_allow_ffi_grants": ["git -> diff (0 c_sources, 0 libs)", "git -> walk (0 c_sources, 0 libs)"]
+  },
+  "benchmark_summary": {
+    "status": "measured_pilot",
+    "generated_at": "2026-12-28T22:04:42.802Z",
+    "tasks_total": 20,
+    "dev_tasks": 8,
+    "holdout_tasks": 12,
+    "errors": 0,
+    "timeouts": 0,
+    "repos": [
+      { "name": "git", "url": "https://github.com/git/git.git", "pinned_head": "b8df996a24bc06948c56486b388fbc1434fcb18b", "tracked_files": 4882 },
+      { "name": "go", "url": "https://github.com/golang/go.git", "pinned_head": "40642cd90d6b4ae679e61c636f0f64c65f069e5a", "tracked_files": 16825 }
+    ],
+    "budget_4096": {
+      "revctx": { "recall_at_5": 0.375, "recall_at_byte_budget": 0.375, "mrr": 0.342, "cold_p50_ms": 614.4, "warm_p50_ms": 607.5, "avg_bytes": 3369, "avg_wire_bytes": 9290, "peak_rss_kib_max_probe": 35776 },
+      "git_grep_pinned": { "recall_at_5": 0.15, "recall_at_byte_budget": 0.15, "mrr": 0.15, "cold_p50_ms": 65.1, "warm_p50_ms": 63.6, "avg_bytes": 186, "avg_wire_bytes": 186, "peak_rss_kib_max_probe": 94752 },
+      "budgeted_grep_wrapper": { "recall_at_5": 0.575, "recall_at_byte_budget": 0.6, "mrr": 0.454, "cold_p50_ms": 405.2, "warm_p50_ms": 398.7, "avg_bytes": 3061, "avg_wire_bytes": 3061, "peak_rss_kib_max_probe": 95520 },
+      "revctx_vs_git_grep_recall_budget": { "wins": 6, "ties": 12, "losses": 2 },
+      "revctx_vs_budgeted_grep_recall_budget": { "wins": 4, "ties": 6, "losses": 10 }
+    },
+    "budget_16384": {
+      "revctx": { "recall_at_5": 0.575, "recall_at_byte_budget": 0.575, "mrr": 0.421, "cold_p50_ms": 607.8, "warm_p50_ms": 608.4, "avg_bytes": 11592, "avg_wire_bytes": 29458, "peak_rss_kib_max_probe": 35776 },
+      "git_grep_pinned": { "recall_at_5": 0.15, "recall_at_byte_budget": 0.15, "mrr": 0.15, "cold_p50_ms": 66.5, "warm_p50_ms": 62.3, "avg_bytes": 186, "avg_wire_bytes": 186, "peak_rss_kib_max_probe": 94752 },
+      "budgeted_grep_wrapper": { "recall_at_5": 0.575, "recall_at_byte_budget": 0.625, "mrr": 0.454, "cold_p50_ms": 389.7, "warm_p50_ms": 411.7, "avg_bytes": 4529, "avg_wire_bytes": 4529, "peak_rss_kib_max_probe": 95520 },
+      "revctx_vs_git_grep_recall_budget": { "wins": 10, "ties": 9, "losses": 1 },
+      "revctx_vs_budgeted_grep_recall_budget": { "wins": 5, "ties": 9, "losses": 6 }
+    },
+    "accounting_notes": [
+      "revctx charges excerpt bytes (used_bytes; wire_bytes reported separately); git_grep_pinned charges full stdout lines; budgeted_grep_wrapper charges snippet bytes with 1 window per distinct file.",
+      "RSS values are single-task /usr/bin/time -l probes at 16 KiB per repo; wrapper RSS excludes Node packing and later term subprocesses.",
+      "go-05 miss is caused by the 64 MiB byte-scan limit halting alphabetical traversal after 6,407 eligible files."
+    ],
+    "report_path": "docs/benchmark_report.md",
+    "results_path": "docs/benchmark_results.json"
+  },
+  "diagrams": [
+    "docs/diagrams/revctx-architecture.svg"
+  ],
+  "screenshots": [
+    "docs/screenshots/mcp_pinned_excerpt_demo.png",
+    "docs/screenshots/benchmark_vs_git_grep.png"
+  ],
+  "caveats": [
+    "Blood 0.0.24 is early pre-alpha with no backward-compatibility guarantee before 1.0 and known ownership-checker gaps.",
+    "Blood cryptography and TLS are unaudited and not for production use.",
+    "Transitive allow_ffi: true grants on git->diff and git->walk are NOT a security sandbox.",
+    "Verified on macOS arm64 only; Linux parity was not executed.",
+    "Packed delta-chain header inspection in upstream locked pkg/git (v0.0.24) reconstructs deltas up to its private 64 MiB pack-set limit before revctx checks returned max_blob_bytes (default 1 MiB).",
+    "Live notifications/cancelled provides post-cancellation isolation, not mid-scan preemption on the synchronous server thread.",
+    "Unknown tool names are echoed back to the same caller by upstream pkg/mcp (-32602), never to stderr telemetry.",
+    "No cryptographic attestation, multi-repo index, or Tree-sitter AST graph in v1.",
+    "Benchmark is a 20-task pilot; revctx lost overall to budgeted_grep_wrapper at both 4 KiB and 16 KiB caps."
+  ]
+}

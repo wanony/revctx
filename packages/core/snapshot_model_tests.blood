@@ -1,0 +1,604 @@
+/// Formal Model A (`verify.Model`) and conformance tests (`verify.try_conform`) for
+/// `revctx.core.SnapshotRouter`, plus 4 identity-pinned mutants proving the conformance harness
+/// catches HEAD fallback, path-only caching, worktree contamination, and publish-after-cancel.
+namespace revctx.core
+
+/// Two distinct immutable commits modeled in Model A.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ModelRev {
+    CommitA
+    CommitB
+}
+
+priv fn ModelRev.oid(r: ModelRev) -> str {
+    match r {
+        .CommitA => "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .CommitB => "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    }
+}
+
+priv fn ModelRev.other(r: ModelRev) -> ModelRev {
+    match r {
+        .CommitA => .CommitB,
+        .CommitB => .CommitA,
+    }
+}
+
+priv fn ModelRev.label(r: ModelRev) -> str {
+    match r {
+        .CommitA => "A",
+        .CommitB => "B",
+    }
+}
+
+/// Two distinct repository-relative paths modeled in Model A.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ModelPath {
+    Path1
+    Path2
+}
+
+priv fn ModelPath.as_str(p: ModelPath) -> str {
+    match p {
+        .Path1 => "src/pricing.ts",
+        .Path2 => "src/legacy_tariff.ts",
+    }
+}
+
+priv fn ModelPath.label(p: ModelPath) -> str {
+    match p {
+        .Path1 => "1",
+        .Path2 => "2",
+    }
+}
+
+/// Four distinct immutable committed blobs plus one dirty worktree contamination blob.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum ModelBlob {
+    BlobA1
+    BlobA2
+    BlobB1
+    BlobB2
+    DirtyBlob
+}
+
+priv fn ModelBlob.oid(b: ModelBlob) -> str {
+    match b {
+        .BlobA1 => "1111111111111111111111111111111111111111",
+        .BlobA2 => "2222222222222222222222222222222222222222",
+        .BlobB1 => "3333333333333333333333333333333333333333",
+        .BlobB2 => "4444444444444444444444444444444444444444",
+        .DirtyBlob => "dddddddddddddddddddddddddddddddddddddddd",
+    }
+}
+
+priv fn blob_from_oid(oid: str) -> Option<ModelBlob> {
+    if oid == ModelBlob.BlobA1.oid() { return .Some(.BlobA1) }
+    if oid == ModelBlob.BlobA2.oid() { return .Some(.BlobA2) }
+    if oid == ModelBlob.BlobB1.oid() { return .Some(.BlobB1) }
+    if oid == ModelBlob.BlobB2.oid() { return .Some(.BlobB2) }
+    if oid == ModelBlob.DirtyBlob.oid() { return .Some(.DirtyBlob) }
+    .None
+}
+
+/// Ground-truth immutable blob stored at `(rev, path)`.
+priv fn ground_truth(rev: ModelRev, path: ModelPath) -> ModelBlob {
+    match (rev, path) {
+        (.CommitA, .Path1) => .BlobA1,
+        (.CommitA, .Path2) => .BlobA2,
+        (.CommitB, .Path1) => .BlobB1,
+        (.CommitB, .Path2) => .BlobB2,
+    }
+}
+
+/// In-flight snapshot read tracked by Model A.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct InFlightReq {
+    pinned_rev: ModelRev
+    path: ModelPath
+    cancelled: bool
+}
+
+/// Commit-and-path-indexed cache slots for `(A,1), (A,2), (B,1), (B,2)`.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct CacheSlots {
+    a1: Option<ModelBlob>
+    a2: Option<ModelBlob>
+    b1: Option<ModelBlob>
+    b2: Option<ModelBlob>
+}
+
+priv fn empty_cache() -> CacheSlots {
+    CacheSlots { a1: .None, a2: .None, b1: .None, b2: .None }
+}
+
+priv fn cache_get(c: CacheSlots, rev: ModelRev, path: ModelPath) -> Option<ModelBlob> {
+    match (rev, path) {
+        (.CommitA, .Path1) => c.a1,
+        (.CommitA, .Path2) => c.a2,
+        (.CommitB, .Path1) => c.b1,
+        (.CommitB, .Path2) => c.b2,
+    }
+}
+
+priv fn cache_set(c: CacheSlots, rev: ModelRev, path: ModelPath, blob: ModelBlob) -> CacheSlots {
+    match (rev, path) {
+        (.CommitA, .Path1) => CacheSlots { a1: .Some(blob), a2: c.a2, b1: c.b1, b2: c.b2 },
+        (.CommitA, .Path2) => CacheSlots { a1: c.a1, a2: .Some(blob), b1: c.b1, b2: c.b2 },
+        (.CommitB, .Path1) => CacheSlots { a1: c.a1, a2: c.a2, b1: .Some(blob), b2: c.b2 },
+        (.CommitB, .Path2) => CacheSlots { a1: c.a1, a2: c.a2, b1: c.b1, b2: .Some(blob) },
+    }
+}
+
+/// Last published response paired with its expected ground-truth blob.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct PublishedRecord {
+    blob: ModelBlob
+    expected: ModelBlob
+    from_cancelled: bool
+}
+
+/// Complete state of Model A.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv struct SnapshotState {
+    head_rev: ModelRev
+    worktree_dirty: bool
+    in_flight: Option<InFlightReq>
+    cache: CacheSlots
+    last_published: Option<PublishedRecord>
+}
+
+/// Legal actions driving Model A and the `SnapshotRouter` SUT.
+@derive(Copy, Eq, Ord, Hash, Show)
+priv enum SnapshotAct {
+    HeadSwitch { rev: ModelRev }
+    WorktreeEdit { dirty: bool }
+    StartRead { rev: ModelRev, path: ModelPath }
+    Cancel
+    Publish
+}
+
+/// Mutant injected either into the model or into the real `SnapshotRouter` SUT wrapper.
+@derive(Copy, Eq, Show)
+priv enum MutantKind {
+    None
+    HeadInsteadOfPinned
+    PathOnlyCache
+    WorktreeFallback
+    PublishAfterCancel
+}
+
+@derive(Copy)
+priv struct SnapshotModel {
+    mutant: MutantKind
+}
+
+impl verify.Named<SnapshotAct> for SnapshotModel {
+    fn action_name(_m: Self, a: SnapshotAct) -> str {
+        match a {
+            .HeadSwitch { .. } => "head_switch",
+            .WorktreeEdit { .. } => "worktree_edit",
+            .StartRead { .. } => "start_read",
+            .Cancel => "cancel",
+            .Publish => "publish",
+        }
+    }
+}
+
+impl verify.Model<SnapshotState, SnapshotAct> for SnapshotModel {
+    fn init(_m: Self, mut out: Vec<SnapshotState>) {
+        out.push(SnapshotState {
+            head_rev: .CommitA,
+            worktree_dirty: false,
+            in_flight: .None,
+            cache: empty_cache(),
+            last_published: .None,
+        })
+    }
+
+    fn actions(_m: Self, s: SnapshotState, mut out: Vec<SnapshotAct>) {
+        out.push(.HeadSwitch { rev: s.head_rev.other() })
+        out.push(.WorktreeEdit { dirty: !s.worktree_dirty })
+        match s.in_flight {
+            .None => {
+                out.push(.StartRead { rev: .CommitA, path: .Path1 })
+                out.push(.StartRead { rev: .CommitA, path: .Path2 })
+                out.push(.StartRead { rev: .CommitB, path: .Path1 })
+                out.push(.StartRead { rev: .CommitB, path: .Path2 })
+            },
+            .Some(req) => {
+                if !req.cancelled {
+                    out.push(.Cancel)
+                }
+                out.push(.Publish)
+            },
+        }
+    }
+
+    fn step(m: Self, s: SnapshotState, a: SnapshotAct) -> Option<SnapshotState> {
+        match a {
+            .HeadSwitch { rev } => .Some(SnapshotState {
+                head_rev: rev,
+                worktree_dirty: s.worktree_dirty,
+                in_flight: s.in_flight,
+                cache: s.cache,
+                last_published: s.last_published,
+            }),
+            .WorktreeEdit { dirty } => .Some(SnapshotState {
+                head_rev: s.head_rev,
+                worktree_dirty: dirty,
+                in_flight: s.in_flight,
+                cache: s.cache,
+                last_published: s.last_published,
+            }),
+            .StartRead { rev, path } => {
+                if s.in_flight is .Some(_) { return .None }
+                .Some(SnapshotState {
+                    head_rev: s.head_rev,
+                    worktree_dirty: s.worktree_dirty,
+                    in_flight: .Some(InFlightReq {
+                        pinned_rev: rev,
+                        path,
+                        cancelled: false,
+                    }),
+                    cache: s.cache,
+                    last_published: s.last_published,
+                })
+            },
+            .Cancel => {
+                let .Some(req) = s.in_flight else { return .None }
+                if req.cancelled { return .None }
+                .Some(SnapshotState {
+                    head_rev: s.head_rev,
+                    worktree_dirty: s.worktree_dirty,
+                    in_flight: .Some(InFlightReq {
+                        pinned_rev: req.pinned_rev,
+                        path: req.path,
+                        cancelled: true,
+                    }),
+                    cache: s.cache,
+                    last_published: s.last_published,
+                })
+            },
+            .Publish => {
+                let .Some(req) = s.in_flight else { return .None }
+                let expected: ModelBlob = ground_truth(req.pinned_rev, req.path)
+                if req.cancelled {
+                    if m.mutant is .PublishAfterCancel {
+                        return .Some(SnapshotState {
+                            head_rev: s.head_rev,
+                            worktree_dirty: s.worktree_dirty,
+                            in_flight: .None,
+                            cache: s.cache,
+                            last_published: .Some(PublishedRecord {
+                                blob: expected,
+                                expected,
+                                from_cancelled: true,
+                            }),
+                        })
+                    }
+                    return .Some(SnapshotState {
+                        head_rev: s.head_rev,
+                        worktree_dirty: s.worktree_dirty,
+                        in_flight: .None,
+                        cache: s.cache,
+                        last_published: s.last_published,
+                    })
+                }
+
+                let effective_rev: ModelRev = if m.mutant is .HeadInsteadOfPinned {
+                    s.head_rev
+                } else {
+                    req.pinned_rev
+                }
+                let cache_rev: ModelRev = if m.mutant is .PathOnlyCache {
+                    .CommitA
+                } else {
+                    effective_rev
+                }
+                let resolved: ModelBlob = if s.worktree_dirty && m.mutant is .WorktreeFallback {
+                    .DirtyBlob
+                } else {
+                    match cache_get(s.cache, cache_rev, req.path) {
+                        .Some(hit) => hit,
+                        .None => ground_truth(effective_rev, req.path),
+                    }
+                }
+                let next_cache: CacheSlots = if m.mutant is .PathOnlyCache {
+                    cache_set(s.cache, .CommitA, req.path, resolved)
+                } else {
+                    cache_set(s.cache, req.pinned_rev, req.path, resolved)
+                }
+                .Some(SnapshotState {
+                    head_rev: s.head_rev,
+                    worktree_dirty: s.worktree_dirty,
+                    in_flight: .None,
+                    cache: next_cache,
+                    last_published: .Some(PublishedRecord {
+                        blob: resolved,
+                        expected,
+                        from_cancelled: false,
+                    }),
+                })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SnapshotState, mut broken: Vec<verify.FailureId>) {
+        if s.last_published is .Some(rec) {
+            if rec.from_cancelled {
+                broken.push(verify.FailureId.invariant("publish", .Custom("no_publish_after_cancel")))
+            }
+            if rec.blob != rec.expected {
+                broken.push(verify.FailureId.invariant("publish", .Custom("published_matches_pinned")))
+            }
+        }
+        let cache_bad: bool = false
+        if cache_get(s.cache, .CommitA, .Path1) is .Some(b) {
+            if b != ground_truth(.CommitA, .Path1) { cache_bad = true }
+        }
+        if cache_get(s.cache, .CommitA, .Path2) is .Some(b) {
+            if b != ground_truth(.CommitA, .Path2) { cache_bad = true }
+        }
+        if cache_get(s.cache, .CommitB, .Path1) is .Some(b) {
+            if b != ground_truth(.CommitB, .Path1) { cache_bad = true }
+        }
+        if cache_get(s.cache, .CommitB, .Path2) is .Some(b) {
+            if b != ground_truth(.CommitB, .Path2) { cache_bad = true }
+        }
+        if cache_bad {
+            broken.push(verify.FailureId.invariant("cache", .Custom("cache_commit_isolated")))
+        }
+    }
+}
+
+/// Real conformance SUT delegating cache storage and cancellation tracking directly to
+/// `revctx.core.SnapshotRouter`.
+priv struct RouterSut {
+    router: SnapshotRouter
+    head_rev: ModelRev
+    worktree_dirty: bool
+    in_flight: Option<InFlightReq>
+    active_req_id: str
+    next_seq: u64
+    last_published: Option<PublishedRecord>
+    mutant: MutantKind
+}
+
+priv fn RouterSut.new(mutant: MutantKind) -> RouterSut {
+    RouterSut {
+        router: SnapshotRouter.new(8u64),
+        head_rev: .CommitA,
+        worktree_dirty: false,
+        in_flight: .None,
+        active_req_id: "",
+        next_seq: 1u64,
+        last_published: .None,
+        mutant,
+    }
+}
+
+priv fn observe_slot(r: SnapshotRouter, rev: ModelRev, path: ModelPath) -> Option<ModelBlob> {
+    match r.lookup_cached(rev.oid(), path.as_str()) {
+        .Some(oid) => blob_from_oid(oid),
+        .None => .None,
+    }
+}
+
+impl verify.Sut<SnapshotState, SnapshotAct> for RouterSut {
+    fn reset(mut sut: Self) {
+        sut.router = SnapshotRouter.new(8u64)
+        sut.head_rev = .CommitA
+        sut.worktree_dirty = false
+        sut.in_flight = .None
+        sut.active_req_id = ""
+        sut.next_seq = 1u64
+        sut.last_published = .None
+    }
+
+    fn apply(mut sut: Self, a: SnapshotAct) fails { verify.Refused } {
+        match a {
+            .HeadSwitch { rev } => {
+                sut.head_rev = rev
+            },
+            .WorktreeEdit { dirty } => {
+                sut.worktree_dirty = dirty
+            },
+            .StartRead { rev, path } => {
+                if sut.in_flight is .Some(_) { fail verify.Refused {} }
+                let id: str = "req-${sut.next_seq}"
+                sut.next_seq += 1u64
+                sut.router.begin(id)
+                sut.active_req_id = id
+                sut.in_flight = .Some(InFlightReq {
+                    pinned_rev: rev,
+                    path,
+                    cancelled: false,
+                })
+            },
+            .Cancel => {
+                let .Some(req) = sut.in_flight else { fail verify.Refused {} }
+                if req.cancelled { fail verify.Refused {} }
+                let ok: bool = sut.router.cancel(sut.active_req_id)
+                if !ok { fail verify.Refused {} }
+                sut.in_flight = .Some(InFlightReq {
+                    pinned_rev: req.pinned_rev,
+                    path: req.path,
+                    cancelled: sut.router.is_cancelled(sut.active_req_id),
+                })
+            },
+            .Publish => {
+                let .Some(req) = sut.in_flight else { fail verify.Refused {} }
+                let expected: ModelBlob = ground_truth(req.pinned_rev, req.path)
+                let req_id: str = sut.active_req_id.clone()
+                sut.in_flight = .None
+                sut.active_req_id = ""
+
+                let cancelled_now: bool = sut.router.is_cancelled(req_id)
+                let publish_res: Result<(), RouterError> = try {
+                    sut.router.finish_publish(req_id)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+
+                match publish_res {
+                    .Err(RouterError.PublishCancelled) => {
+                        if sut.mutant is .PublishAfterCancel && cancelled_now {
+                            sut.last_published = .Some(PublishedRecord {
+                                blob: expected,
+                                expected,
+                                from_cancelled: true,
+                            })
+                        }
+                    },
+                    .Err(RouterError.UnknownRequest) => fail verify.Refused {},
+                    .Ok(()) => {
+                        let effective_rev: ModelRev = if sut.mutant is .HeadInsteadOfPinned {
+                            sut.head_rev
+                        } else {
+                            req.pinned_rev
+                        }
+                        let cache_rev_oid: str = if sut.mutant is .PathOnlyCache {
+                            ModelRev.CommitA.oid()
+                        } else {
+                            effective_rev.oid()
+                        }
+                        let blob: ModelBlob = if sut.worktree_dirty && sut.mutant is .WorktreeFallback {
+                            .DirtyBlob
+                        } else {
+                            match sut.router.lookup_cached(cache_rev_oid, req.path.as_str()) {
+                                .Some(hit_oid) => blob_from_oid(hit_oid) ?? ground_truth(effective_rev, req.path),
+                                .None => ground_truth(effective_rev, req.path),
+                            }
+                        }
+                        sut.router.store_cached(cache_rev_oid, req.path.as_str(), blob.oid())
+                        sut.last_published = .Some(PublishedRecord {
+                            blob,
+                            expected,
+                            from_cancelled: false,
+                        })
+                    },
+                }
+            },
+        }
+    }
+
+    fn observe(sut: Self) -> SnapshotState {
+        let observed_in_flight: Option<InFlightReq> = match sut.in_flight {
+            .None => .None,
+            .Some(req) => .Some(InFlightReq {
+                pinned_rev: req.pinned_rev,
+                path: req.path,
+                cancelled: sut.router.is_cancelled(sut.active_req_id),
+            }),
+        }
+        SnapshotState {
+            head_rev: sut.head_rev,
+            worktree_dirty: sut.worktree_dirty,
+            in_flight: observed_in_flight,
+            cache: CacheSlots {
+                a1: observe_slot(sut.router, .CommitA, .Path1),
+                a2: observe_slot(sut.router, .CommitA, .Path2),
+                b1: observe_slot(sut.router, .CommitB, .Path1),
+                b2: observe_slot(sut.router, .CommitB, .Path2),
+            },
+            last_published: sut.last_published,
+        }
+    }
+}
+
+test "snapshot_model_conformance: exhaustive Model A proof, real SnapshotRouter conformance, and 4 identity-pinned mutants" {
+    let sound_model = SnapshotModel { mutant: .None }
+    let sp = verify.spec<SnapshotModel, SnapshotState, SnapshotAct>(sound_model)
+    let explored = sp.try_explore(.{ name: "snapshot_model_a" })
+    assert explored.verdict is verify.Proof.Proved { .. }
+
+    // Sound real SnapshotRouter conforms across every reachable edge of Model A.
+    let good_sut = RouterSut.new(.None)
+    let conform_verdict: verify.Proof<SnapshotAct> = sp.try_conform(
+        explored.space,
+        mut good_sut,
+        .{ name: "snapshot_model_a_sut" },
+    )
+    assert conform_verdict is verify.Proof.Proved { .. }
+
+    // 4 identity-pinned SUT mutants caught directly by try_conform against the real SnapshotRouter wrapper.
+    let sut_m1 = RouterSut.new(.HeadInsteadOfPinned)
+    let v_m1 = sp.try_conform(explored.space, mut sut_m1, .{ name: "mutant_head" })
+
+    let sut_m2 = RouterSut.new(.PathOnlyCache)
+    let v_m2 = sp.try_conform(explored.space, mut sut_m2, .{ name: "mutant_path_cache" })
+
+    let sut_m3 = RouterSut.new(.WorktreeFallback)
+    let v_m3 = sp.try_conform(explored.space, mut sut_m3, .{ name: "mutant_worktree" })
+
+    let sut_m4 = RouterSut.new(.PublishAfterCancel)
+    let v_m4 = sp.try_conform(explored.space, mut sut_m4, .{ name: "mutant_cancel" })
+
+    let sut_checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "HeadInsteadOfPinned",
+            v_m1,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.ConformDrift),
+        ),
+        verify.breaks(
+            "PathOnlyCache",
+            v_m2,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.ConformDrift),
+        ),
+        verify.breaks(
+            "WorktreeFallback",
+            v_m3,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.ConformDrift),
+        ),
+        verify.breaks(
+            "PublishAfterCancel",
+            v_m4,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.ConformDrift),
+        ),
+    ]
+    assert verify.all_break(sut_checks) is .Ok(4u64)
+
+    // 4 identity-pinned model-level mutants prove each safety invariant in Model A is non-vacuous.
+    let model_m1 = verify.spec<SnapshotModel, SnapshotState, SnapshotAct>(SnapshotModel { mutant: .HeadInsteadOfPinned })
+        .try_explore(.{ name: "model_mutant_head" })
+    let model_m2 = verify.spec<SnapshotModel, SnapshotState, SnapshotAct>(SnapshotModel { mutant: .PathOnlyCache })
+        .try_explore(.{ name: "model_mutant_path_cache" })
+    let model_m3 = verify.spec<SnapshotModel, SnapshotState, SnapshotAct>(SnapshotModel { mutant: .WorktreeFallback })
+        .try_explore(.{ name: "model_mutant_worktree" })
+    let model_m4 = verify.spec<SnapshotModel, SnapshotState, SnapshotAct>(SnapshotModel { mutant: .PublishAfterCancel })
+        .try_explore(.{ name: "model_mutant_cancel" })
+
+    let model_checks: Vec<verify.BreakVerdict> = [
+        verify.breaks(
+            "Model.HeadInsteadOfPinned",
+            model_m1.verdict,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.Custom("published_matches_pinned")),
+        ),
+        verify.breaks(
+            "Model.PathOnlyCache",
+            model_m2.verdict,
+            op: .Some("cache"),
+            kind: .Some(verify.FailureKind.Custom("cache_commit_isolated")),
+        ),
+        verify.breaks(
+            "Model.WorktreeFallback",
+            model_m3.verdict,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.Custom("published_matches_pinned")),
+        ),
+        verify.breaks(
+            "Model.PublishAfterCancel",
+            model_m4.verdict,
+            op: .Some("publish"),
+            kind: .Some(verify.FailureKind.Custom("no_publish_after_cancel")),
+        ),
+    ]
+    assert verify.all_break(model_checks) is .Ok(4u64)
+}

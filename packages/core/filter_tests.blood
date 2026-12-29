@@ -1,0 +1,203 @@
+/// Unit tests for `packages/core/filter.blood`.
+namespace revctx.core
+
+priv fn expect_path_err(raw: str) -> Option<PolicyError> {
+    try {
+        let _ = validate_and_filter_path(raw)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn expect_rev_err(rev: str) -> Option<PolicyError> {
+    try {
+        let _ = validate_revision_spec(rev)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+priv fn expect_blob_err(bytes: [u8], max_bytes: u64) -> Option<PolicyError> {
+    try {
+        let _ = check_blob_text_safety(bytes, max_bytes)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+}
+
+test "filter: valid relative paths pass through unchanged" {
+    assert validate_and_filter_path("src/lib.blood")? == "src/lib.blood"
+    assert validate_and_filter_path("packages/core/filter.blood")? == "packages/core/filter.blood"
+    assert validate_and_filter_path("README.md")? == "README.md"
+    assert validate_and_filter_path("a/b/c.txt")? == "a/b/c.txt"
+}
+
+test "filter: empty, oversized, absolute, drive, backslash, and control paths rejected" {
+    assert expect_path_err("") == .Some(PolicyError.EmptyPath)
+    assert expect_path_err("/etc/passwd") == .Some(PolicyError.AbsolutePath)
+    assert expect_path_err("\\windows\\win.ini") == .Some(PolicyError.AbsolutePath)
+    assert expect_path_err("C:foo/bar") == .Some(PolicyError.AbsolutePath)
+    assert expect_path_err("c:/foo/bar") == .Some(PolicyError.AbsolutePath)
+    assert expect_path_err("a\\b.txt") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("a\nb.txt") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("a\tb.txt") == .Some(PolicyError.InvalidPathSegment)
+    let with_nul: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_nul.push_str("a")
+    with_nul.push_byte(0u8)
+    with_nul.push_str("b")
+    let nul_str: str = with_nul.to_str()?
+    assert expect_path_err(nul_str) == .Some(PolicyError.InvalidPathSegment)
+    let with_del: std.bytes.Bytes = std.bytes.Bytes.new()
+    with_del.push_str("a")
+    with_del.push_byte(0x7Fu8)
+    let del_str: str = with_del.to_str()?
+    assert expect_path_err(del_str) == .Some(PolicyError.InvalidPathSegment)
+
+    let long_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1025u64)
+    for _ in 0u64..1025u64 { long_buf.push_byte('a') }
+    let long_str: str = long_buf.to_str()?
+    assert expect_path_err(long_str) == .Some(PolicyError.PathTooLong)
+}
+
+test "filter: traversal, empty segments, and .git segment rejected" {
+    assert expect_path_err(".") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("..") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("a/../b") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("a/./b") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("a//b") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err("a/b/") == .Some(PolicyError.InvalidPathSegment)
+    assert expect_path_err(".git/config") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("sub/.GIT/HEAD") == .Some(PolicyError.SensitivePath)
+}
+
+test "filter: sensitive filenames and directories rejected case-insensitively" {
+    assert expect_path_err(".env") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("app/.ENV.local") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("certs/server.PEM") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("tls/priv.key") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("store.p12") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("store.pfx") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("trust.jks") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("vault.kdbx") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("id_rsa") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("id_rsa.pub") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("id_ed25519") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("my_Secret_config.json") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("aws_credentials.toml") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".npmrc") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".netrc") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".pypirc") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".aws/config") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".ssh/known_hosts") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".gnupg/trustdb.gpg") == .Some(PolicyError.SensitivePath)
+}
+
+test "filter: binary extensions rejected case-insensitively" {
+    assert expect_path_err("img/logo.PNG") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("a.jpg") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("a.jpeg") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("a.gif") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("a.webp") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("doc.pdf") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("arc.zip") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("arc.gz") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("arc.tar") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("mod.wasm") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("a.o") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("lib.a") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("lib.so") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("lib.dylib") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("app.exe") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("data.bin") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("Main.class") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("app.jar") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("obj.pack") == .Some(PolicyError.BinaryPath)
+    assert expect_path_err("obj.idx") == .Some(PolicyError.BinaryPath)
+}
+
+test "filter: revision spec validation blocks colon, dash, whitespace, and oversized input" {
+    assert validate_revision_spec("HEAD")? == "HEAD"
+    assert validate_revision_spec("HEAD~1")? == "HEAD~1"
+    assert validate_revision_spec("refs/heads/main")? == "refs/heads/main"
+    assert validate_revision_spec("0123456789abcdef0123456789abcdef01234567")? == "0123456789abcdef0123456789abcdef01234567"
+
+    assert expect_rev_err("") == .Some(PolicyError.InvalidRevision)
+    assert expect_rev_err("-flag") == .Some(PolicyError.InvalidRevision)
+    assert expect_rev_err("HEAD:.env") == .Some(PolicyError.InvalidRevision)
+    assert expect_rev_err("main:src/lib.blood") == .Some(PolicyError.InvalidRevision)
+    assert expect_rev_err("HEAD main") == .Some(PolicyError.InvalidRevision)
+    assert expect_rev_err("HEAD\n") == .Some(PolicyError.InvalidRevision)
+
+    let long_rev: std.bytes.Bytes = std.bytes.Bytes.with_capacity(257u64)
+    for _ in 0u64..257u64 { long_rev.push_byte('a') }
+    let long_rev_str: str = long_rev.to_str()?
+    assert expect_rev_err(long_rev_str) == .Some(PolicyError.InvalidRevision)
+}
+
+test "filter: blob safety checks size, NUL, UTF-8, and secret markers" {
+    let ok_bytes: Vec<u8> = std.bytes.of_str("hello world\n")
+    assert check_blob_text_safety(ok_bytes.view_of(), 100u64)? == "hello world\n"
+    assert expect_blob_err(ok_bytes.view_of(), 4u64) == .Some(PolicyError.BlobTooLarge)
+
+    let nul_bytes: Vec<u8> = [65u8, 0u8, 66u8]
+    assert expect_blob_err(nul_bytes.view_of(), 100u64) == .Some(PolicyError.BinaryBlob)
+
+    let bad_utf8: Vec<u8> = [0xFFu8, 0xFEu8]
+    assert expect_blob_err(bad_utf8.view_of(), 100u64) == .Some(PolicyError.BinaryBlob)
+
+    // Construct synthetic PEM header dynamically.
+    let pem_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    pem_hdr.push_str("-----BEGIN ")
+    pem_hdr.push_str("RSA ")
+    pem_hdr.push_str("PRIVATE KEY-----")
+    assert expect_blob_err(pem_hdr.view_of(), 1024u64) == .Some(PolicyError.SecretDetected)
+
+    // Synthetic AWS-shaped key prefix + 16 uppercase alnum chars.
+    let akia: std.bytes.Bytes = std.bytes.Bytes.new()
+    akia.push_str("AK")
+    akia.push_str("IA")
+    akia.push_str("0000000000000000")
+    assert expect_blob_err(akia.view_of(), 1024u64) == .Some(PolicyError.SecretDetected)
+
+    let ghp: std.bytes.Bytes = std.bytes.Bytes.new()
+    ghp.push_str("gh")
+    ghp.push_str("p_exampletoken")
+    assert expect_blob_err(ghp.view_of(), 1024u64) == .Some(PolicyError.SecretDetected)
+
+    let sk: std.bytes.Bytes = std.bytes.Bytes.new()
+    sk.push_str("s")
+    sk.push_str("k-exampletoken")
+    assert expect_blob_err(sk.view_of(), 1024u64) == .Some(PolicyError.SecretDetected)
+
+    let canary: std.bytes.Bytes = std.bytes.Bytes.new()
+    canary.push_str("CANARY_")
+    canary.push_str("SECRET_12345")
+    assert expect_blob_err(canary.view_of(), 1024u64) == .Some(PolicyError.SecretDetected)
+}
+
+test "filter: error codes and messages never leak raw input" {
+    assert PolicyError.SensitivePath.code() == "sensitive_path"
+    assert PolicyError.InvalidRevision.code() == "invalid_revision"
+    assert !PolicyError.SensitivePath.message().is_empty()
+    assert !PolicyError.SecretDetected.message().is_empty()
+}
+
+test "filter: trailing spaces and dots cannot evade sensitive rules and PEM window is bounded" {
+    assert expect_path_err(".env.") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err(".env ") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("sub/.env. .") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("dir/id_rsa ") == .Some(PolicyError.SensitivePath)
+    assert expect_path_err("dir/cert.pem.") == .Some(PolicyError.SensitivePath)
+
+    // Repeated BEGIN tokens without a nearby suffix must terminate cleanly without false positive.
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    for _ in 0u64..128u64 {
+        buf.push_str("-----BEGIN NOT_A_KEY ")
+    }
+    buf.push_str("padding ")
+    let ok_text: str = check_blob_text_safety(buf.view_of(), 8192u64)?
+    assert ok_text.len() > 2000u64
+}

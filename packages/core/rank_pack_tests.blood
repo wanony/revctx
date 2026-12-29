@@ -1,0 +1,287 @@
+/// Pure unit tests for `packages/core/rank_pack.blood`.
+namespace revctx.core
+
+priv fn mk_cand(path: str, oid: str, start: u64, end: u64, score: i64, excerpt: str) -> Candidate {
+    Candidate {
+        path: path.clone(),
+        blob_oid: oid.clone(),
+        start_line: start,
+        end_line: end,
+        score,
+        excerpt: excerpt.clone(),
+    }
+}
+
+test "rank_pack: tokenize_query lowercases, splits snake_case, deduplicates, filters 1-char, and caps at 16" {
+    let toks = tokenize_query("Compute_Fee compute a fee! FEE::rate x")
+    assert toks == ["compute", "fee", "rate"]
+
+    // If every unique token has length 1, keep them so short identifier queries still match.
+    let single = tokenize_query("x y x z")
+    assert single == ["x", "y", "z"]
+
+    // Punctuation-only or empty input yields no tokens.
+    assert tokenize_query("").is_empty()
+    assert tokenize_query("... ___ !!!").is_empty()
+
+    // Cap at MAX_QUERY_TERMS (16) preserving first-seen order.
+    let many = tokenize_query(
+        "t01 t02 t03 t04 t05 t06 t07 t08 t09 t10 t11 t12 t13 t14 t15 t16 t17 t18 t19",
+    )
+    assert many.len() == MAX_QUERY_TERMS
+    assert many[0] == "t01"
+    assert many[15] == "t16"
+}
+
+test "rank_pack: score_window rewards exact phrase, path matches, fuzzy bonus, and caps spam" {
+    let terms = tokenize_query("compute fee")
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let exact_score = score_window(
+        "compute fee",
+        terms.view_of(),
+        "src/main.blood",
+        "fn compute fee() { return 1 }\n",
+        mut m,
+    )
+    let single_term_score = score_window(
+        "compute fee",
+        terms.view_of(),
+        "src/main.blood",
+        "fn compute() { return 1 }\n",
+        mut m,
+    )
+    let noise_score = score_window(
+        "compute fee",
+        terms.view_of(),
+        "src/main.blood",
+        "let x = 42\n",
+        mut m,
+    )
+    assert exact_score > single_term_score
+    assert single_term_score > noise_score
+    assert noise_score == 0
+
+    // Path bonus: matching term in path adds +8 per distinct term.
+    let no_path = score_window(
+        "fee",
+        ["fee"],
+        "src/util.blood",
+        "let x = 1\n",
+        mut m,
+    )
+    let with_path = score_window(
+        "fee",
+        ["fee"],
+        "src/fee_calc.blood",
+        "let x = 1\n",
+        mut m,
+    )
+    assert with_path - no_path == 8
+
+    // Anti-spam cap: repeating a word 3 times scores the same as repeating it 8 times.
+    let spam3 = score_window(
+        "token",
+        ["token"],
+        "a.txt",
+        "token token token\n",
+        mut m,
+    )
+    let spam8 = score_window(
+        "token",
+        ["token"],
+        "a.txt",
+        "token token token token token token token token\n",
+        mut m,
+    )
+    assert spam3 == spam8
+
+    // Queries longer than 64 bytes skip fuzzy bonus (still score exact/term matches cleanly).
+    let long_q = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi"
+    let long_score = score_window(
+        long_q,
+        ["alpha"],
+        "a.txt",
+        "alpha line\n",
+        mut m,
+    )
+    assert long_score == 15
+}
+
+test "rank_pack: dedupe_and_merge_candidates merges overlaps, gaps, preserves distinct blobs, and is idempotent" {
+    let inputs: Vec<Candidate> = [
+        mk_cand("a.txt", "oid1", 10, 12, 30, "l10\nl11\nl12\n"),
+        mk_cand("a.txt", "oid1", 11, 14, 50, "l11\nl12\nl13\nl14\n"),
+        mk_cand("a.txt", "oid1", 17, 18, 20, "l17\nl18\n"),
+        mk_cand("a.txt", "oid2", 10, 12, 10, "other_oid\n"),
+        mk_cand("b.txt", "oid1", 10, 12, 15, "other_path\n"),
+    ]
+    let merged = dedupe_and_merge_candidates(move inputs, 2)
+    assert merged.len() == 3
+
+    // First group merged 10..=12, 11..=14, and gap-2 17..=18 into 10..=18 with max score 50.
+    assert merged[0].path == "a.txt"
+    assert merged[0].blob_oid == "oid1"
+    assert merged[0].start_line == 10
+    assert merged[0].end_line == 18
+    assert merged[0].score == 50
+    assert merged[0].excerpt == "l10\nl11\nl12\nl13\nl14\nl17\nl18\n"
+
+    // Distinct blob_oid and distinct path are kept separate.
+    assert merged[1].blob_oid == "oid2"
+    assert merged[2].path == "b.txt"
+
+    // Idempotence: merging a second time leaves the result unchanged.
+    let expected = merged.clone()
+    let twice = dedupe_and_merge_candidates(move merged, 2)
+    assert twice == expected
+}
+
+test "rank_pack: dedupe_and_merge_candidates guards u64.MAX overflow" {
+    let inputs: Vec<Candidate> = [
+        mk_cand("a.txt", "oid1", 1, std.u64.MAX, 10, "top\n"),
+        mk_cand("a.txt", "oid1", 5, 6, 20, "sub\n"),
+    ]
+    let merged = dedupe_and_merge_candidates(move inputs, 10)
+    assert merged.len() == 1
+    assert merged[0].start_line == 1
+    assert merged[0].end_line == std.u64.MAX
+    assert merged[0].score == 20
+}
+
+test "rank_pack: deterministic tie-breaking across permuted input orders" {
+    let ord_a: Vec<Candidate> = [
+        mk_cand("b.txt", "oid1", 1, 2, 50, "bb\n"),
+        mk_cand("a.txt", "oid2", 5, 6, 50, "a5o2\n"),
+        mk_cand("a.txt", "oid1", 5, 6, 50, "a5o1\n"),
+        mk_cand("a.txt", "oid1", 1, 2, 50, "a1o1\n"),
+        mk_cand("z.txt", "oid1", 1, 2, 90, "top\n"),
+    ]
+    let ord_b: Vec<Candidate> = [
+        mk_cand("a.txt", "oid1", 1, 2, 50, "a1o1\n"),
+        mk_cand("z.txt", "oid1", 1, 2, 90, "top\n"),
+        mk_cand("b.txt", "oid1", 1, 2, 50, "bb\n"),
+        mk_cand("a.txt", "oid1", 5, 6, 50, "a5o1\n"),
+        mk_cand("a.txt", "oid2", 5, 6, 50, "a5o2\n"),
+    ]
+    let pa = rank_and_pack(move ord_a, 1024, 10)
+    let pb = rank_and_pack(move ord_b, 1024, 10)
+    assert pa == pb
+    assert pa.hint == "complete"
+    assert !pa.truncated
+    assert pa.items.len() == 5
+    // Score 90 first, then ties by (path ASC, start_line ASC, blob_oid ASC).
+    assert pa.items[0].path == "z.txt"
+    assert pa.items[1].excerpt == "a1o1\n"
+    assert pa.items[2].excerpt == "a5o1\n"
+    assert pa.items[3].excerpt == "a5o2\n"
+    assert pa.items[4].path == "b.txt"
+}
+
+test "rank_pack: enforces strict byte budget, top-k prefix stop, and max_results" {
+    let cands: Vec<Candidate> = [
+        mk_cand("a.txt", "o1", 1, 1, 90, "12345"),
+        mk_cand("b.txt", "o2", 1, 1, 80, "123456"),
+        mk_cand("c.txt", "o3", 1, 1, 70, "x"),
+    ]
+    // Budget 8 fits #1 (5 bytes), stops at #2 (6 bytes) rather than skipping to #3 (1 byte).
+    let packed_bytes = rank_and_pack(move cands, 8, 10)
+    assert packed_bytes.items.len() == 1
+    assert packed_bytes.items[0].path == "a.txt"
+    assert packed_bytes.used_bytes == 5
+    assert packed_bytes.used_bytes <= packed_bytes.max_bytes
+    assert packed_bytes.total_candidates == 3
+    assert packed_bytes.omitted_candidates == 2
+    assert packed_bytes.truncated
+    assert packed_bytes.hint == "truncated_max_bytes"
+
+    let cands2: Vec<Candidate> = [
+        mk_cand("a.txt", "o1", 1, 1, 90, "1"),
+        mk_cand("b.txt", "o2", 1, 1, 80, "2"),
+        mk_cand("c.txt", "o3", 1, 1, 70, "3"),
+    ]
+    let packed_count = rank_and_pack(move cands2, 1024, 2)
+    assert packed_count.items.len() == 2
+    assert packed_count.omitted_candidates == 1
+    assert packed_count.truncated
+    assert packed_count.hint == "truncated_max_results"
+}
+
+test "rank_pack: truncates oversized single top hit on UTF-8 char boundary" {
+    // "a" (1) + "é" (2) + "é" (2) = 5 bytes. Budget 4 keeps "aé" (3 bytes).
+    let cands: Vec<Candidate> = [mk_cand("utf8.txt", "o1", 1, 1, 50, "aéé")]
+    let p = rank_and_pack(move cands, 4, 5)
+    assert p.items.len() == 1
+    assert p.items[0].excerpt == "aé"
+    assert p.items[0].byte_len == 3
+    assert p.items[0].truncated
+    assert p.used_bytes == 3
+    assert p.used_bytes <= p.max_bytes
+    assert p.truncated
+    assert p.hint == "truncated_max_bytes"
+    let utf8_ok = try {
+        let _ = std.text.from_utf8_slice(std.bytes.of_str(p.items[0].excerpt).view_of())?
+        true
+    } catch {
+        std.Malformed { .. } => false,
+    }
+    assert utf8_ok
+
+    // Budget 1 on a 4-byte emoji yields cut == 0, so no empty item is emitted.
+    let emoji: Vec<Candidate> = [mk_cand("e.txt", "o1", 1, 1, 50, "😀")]
+    let pe = rank_and_pack(move emoji, 1, 5)
+    assert pe.items.is_empty()
+    assert pe.omitted_candidates == 1
+    assert pe.used_bytes == 0
+    assert pe.truncated
+    assert pe.hint == "truncated_max_bytes"
+}
+
+test "rank_pack: truncated top hit computes exact effective end_line" {
+    // Multiline cut with trailing newline: "aa\nbb\ncc\n", budget 6 keeps "aa\nbb\n" (lines 10-11).
+    let p_nl = rank_and_pack([mk_cand("m.txt", "o1", 10, 12, 50, "aa\nbb\ncc\n")], 6, 5)
+    assert p_nl.items.len() == 1
+    assert p_nl.items[0].excerpt == "aa\nbb\n"
+    assert p_nl.items[0].start_line == 10
+    assert p_nl.items[0].end_line == 11
+    assert p_nl.items[0].truncated
+
+    // Partial-line cut: "aa\nbb\ncc\n", budget 4 keeps "aa\nb" (lines 10-11).
+    let p_part = rank_and_pack([mk_cand("m.txt", "o1", 10, 12, 50, "aa\nbb\ncc\n")], 4, 5)
+    assert p_part.items.len() == 1
+    assert p_part.items[0].excerpt == "aa\nb"
+    assert p_part.items[0].start_line == 10
+    assert p_part.items[0].end_line == 11
+
+    // Single newline cut: "\nline2\nline3\n", budget 1 keeps "\n" (line 1-1, NOT 1-3).
+    let p_one = rank_and_pack([mk_cand("m.txt", "o1", 1, 3, 50, "\nline2\nline3\n")], 1, 5)
+    assert p_one.items.len() == 1
+    assert p_one.items[0].excerpt == "\n"
+    assert p_one.items[0].start_line == 1
+    assert p_one.items[0].end_line == 1
+}
+
+test "rank_pack: empty candidates and zero budgets and JSON round-trip" {
+    let empty = rank_and_pack([], 100, 10)
+    assert empty.items.is_empty()
+    assert empty.total_candidates == 0
+    assert empty.omitted_candidates == 0
+    assert !empty.truncated
+    assert empty.hint == "no_matches"
+
+    let z_bytes = rank_and_pack([mk_cand("a.txt", "o1", 1, 1, 10, "hi")], 0, 5)
+    assert z_bytes.items.is_empty()
+    assert z_bytes.omitted_candidates == 1
+    assert z_bytes.truncated
+    assert z_bytes.hint == "truncated_max_bytes"
+
+    let z_res = rank_and_pack([mk_cand("a.txt", "o1", 1, 1, 10, "hi")], 100, 0)
+    assert z_res.items.is_empty()
+    assert z_res.omitted_candidates == 1
+    assert z_res.truncated
+    assert z_res.hint == "truncated_max_results"
+
+    let sample = rank_and_pack([mk_cand("a.txt", "o1", 1, 1, 10, "hi")], 100, 5)
+    let encoded = std.json.encode<PackedContext>(sample)
+    let decoded = std.json.decode<PackedContext>(encoded)?
+    assert decoded == sample
+}

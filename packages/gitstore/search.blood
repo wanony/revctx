@@ -1,0 +1,665 @@
+/// Read-only revision-pinned repository context search over committed Git objects.
+/// Never walks the worktree, never reads `.git/index`, and never shells out.
+namespace revctx.gitstore
+
+/// Maximum query byte length accepted by `search_pinned_context`.
+priv const MAX_QUERY_BYTES: u64 = 512
+
+/// Number of leading bytes sniffed for NUL before treating a blob as binary.
+priv const SEARCH_BINARY_SNIFF_BYTES: u64 = 8192
+
+/// Gap tolerance (in lines) when merging matching line intervals inside one file.
+priv const INTERVAL_MERGE_GAP_LINES: u64 = 2
+
+/// Maximum lines included when a file matches only by path (no body line match).
+priv const PATH_ONLY_MAX_LINES: u64 = 8
+
+/// Maximum candidate windows kept from any single file.
+priv const MAX_CANDIDATES_PER_FILE: u64 = 5
+
+/// Soft high-water mark triggering compaction of collected candidates across the repo.
+priv const CANDIDATE_COMPACT_TRIGGER: u64 = 1000
+
+/// Target cap retained after compaction of collected candidates across the repo.
+priv const MAX_COLLECTED_CANDIDATES: u64 = 500
+
+/// Hard traversal bounds preventing unbounded object-graph scans on huge repositories.
+@derive(Copy, Eq, Show)
+pub struct ScanLimits {
+    pub max_files_scanned: u64 = 20_000
+    pub max_tree_depth: u64 = 64
+    pub max_total_bytes_scanned: u64 = 67_108_864
+    pub max_entries_visited: u64 = 100_000
+    pub max_trees_read: u64 = 20_000
+    pub context_lines: u64 = 3
+}
+
+/// Returns the default traversal bounds for `search_pinned_context`.
+pub fn ScanLimits.default() -> ScanLimits {
+    ScanLimits {}
+}
+
+/// Immutable, revision-pinned search result returned by `search_pinned_context`.
+@derive(Eq, Show, std.Json)
+pub struct PinnedSearchResult {
+    pub resolved_oid: str
+    pub query_terms: Vec<str>
+    pub items: Vec<revctx.core.PackedItem>
+    pub used_bytes: u64
+    pub max_bytes: u64
+    pub total_candidates: u64
+    pub files_scanned: u64
+    pub files_skipped_policy: u64
+    pub truncated: bool
+    pub source: str
+    pub worktree_status: str
+    pub hint: str
+}
+
+@derive(Copy)
+priv struct LineInterval {
+    priv start_line: u64
+    priv end_line: u64
+}
+
+priv struct SearchState {
+    priv query_trimmed: str
+    priv query_raw_lower: Vec<u8>
+    priv query_terms: Vec<str>
+    priv terms_lower: Vec<Vec<u8>>
+    priv limits: ScanLimits
+    priv scorer: revctx.core.WindowScorer
+    priv candidates: Vec<revctx.core.Candidate>
+    priv files_scanned: u64
+    priv files_skipped_policy: u64
+    priv bytes_scanned: u64
+    priv entries_visited: u64
+    priv trees_read: u64
+    priv scan_truncated: bool
+}
+
+
+priv fn search_ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn search_saturating_add(a: u64, b: u64) -> u64 {
+    if a > std.u64.MAX - b { std.u64.MAX } else { a + b }
+}
+
+priv fn search_saturating_sub(a: u64, b: u64) -> u64 {
+    if a < b { 0 } else { a - b }
+}
+
+priv fn to_lower_ascii_bytes(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    for i in 0..s.len() {
+        out.push(search_ascii_lower(s.byte(i)))
+    }
+    out
+}
+
+/// Fast zero-allocation ASCII case-insensitive substring check.
+/// Expects `needle_lower` to already be ASCII-lowercased.
+priv fn contains_ascii_ci(hay: [u8], needle_lower: [u8]) -> bool {
+    let nlen = needle_lower.len
+    if nlen == 0 || nlen > hay.len {
+        return false
+    }
+    let first = needle_lower[0]
+    let limit = hay.len - nlen
+    let i: u64 = 0
+    while i <= limit {
+        if search_ascii_lower(hay[i]) == first {
+            let matched = true
+            let k: u64 = 1
+            while k < nlen {
+                if search_ascii_lower(hay[i + k]) != needle_lower[k] {
+                    matched = false
+                    break
+                }
+                k += 1
+            }
+            if matched {
+                return true
+            }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn contains_any_ci(hay: [u8], terms_lower: [Vec<u8>], raw_lower: [u8]) -> bool {
+    if raw_lower.len >= 2 && contains_ascii_ci(hay, raw_lower) {
+        return true
+    }
+    for term in terms_lower {
+        if contains_ascii_ci(hay, term.view_of()) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_leading_nul(bytes: [u8]) -> bool {
+    let end = std.num.min<u64>(bytes.len, SEARCH_BINARY_SNIFF_BYTES)
+    for i in 0..end {
+        if bytes[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_sensitive_dir_name(name: str) -> bool {
+    let low = to_lower_ascii_bytes(name)
+    let s = std.text.from_utf8_slice(low.view_of()) catch { std.Malformed { .. } => name.clone() }
+    s == ".git" || s == ".aws" || s == ".ssh" || s == ".gnupg"
+}
+
+priv fn validate_query(query: str) -> str fails { GitStoreError } {
+    let qlen = query.len()
+    if qlen == 0 || qlen > MAX_QUERY_BYTES {
+        fail .ObjectError { kind: "invalid_query" }
+    }
+    for i in 0..qlen {
+        if query.byte(i) == 0u8 {
+            fail .ObjectError { kind: "invalid_query" }
+        }
+    }
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        fail .ObjectError { kind: "invalid_query" }
+    }
+    trimmed
+}
+
+priv fn cmp_tree_entry_name(a: git.object.TreeEntry, b: git.object.TreeEntry) -> Ordering {
+    std.text.cmp(a.name, b.name)
+}
+
+priv fn cmp_cand_rank(a: revctx.core.Candidate, b: revctx.core.Candidate) -> Ordering {
+    if a.score > b.score { return .Less }
+    if a.score < b.score { return .Greater }
+    let by_path = std.text.cmp(a.path, b.path)
+    if !(by_path is .Equal) { return by_path }
+    if a.start_line < b.start_line { return .Less }
+    if a.start_line > b.start_line { return .Greater }
+    std.text.cmp(a.blob_oid, b.blob_oid)
+}
+
+priv fn compact_candidates(mut state: SearchState) {
+    if state.candidates.len() < CANDIDATE_COMPACT_TRIGGER {
+        return
+    }
+    state.candidates.sort_by(cmp_cand_rank)
+    let kept: Vec<revctx.core.Candidate> = Vec.with_capacity<revctx.core.Candidate>(MAX_COLLECTED_CANDIDATES)
+    let limit = std.num.min<u64>(state.candidates.len(), MAX_COLLECTED_CANDIDATES)
+    for i in 0..limit {
+        let cand = state.candidates[i]
+        kept.push(revctx.core.Candidate {
+            path: cand.path.clone(),
+            blob_oid: cand.blob_oid.clone(),
+            start_line: cand.start_line,
+            end_line: cand.end_line,
+            score: cand.score,
+            excerpt: cand.excerpt.clone(),
+        })
+    }
+    state.candidates = kept
+}
+
+priv fn merge_intervals(move raw: Vec<LineInterval>, gap_lines: u64) -> Vec<LineInterval> {
+    if raw.len() <= 1 {
+        return raw
+    }
+    let out: Vec<LineInterval> = []
+    let cur = raw[0]
+    let i: u64 = 1
+    while i < raw.len() {
+        let next = raw[i]
+        let limit = search_saturating_add(search_saturating_add(cur.end_line, gap_lines), 1)
+        if next.start_line <= limit {
+            cur = LineInterval {
+                start_line: cur.start_line,
+                end_line: std.num.max<u64>(cur.end_line, next.end_line),
+            }
+        } else {
+            out.push(cur)
+            cur = next
+        }
+        i += 1
+    }
+    out.push(cur)
+    out
+}
+
+priv fn index_line_spans(text: str) -> (Vec<u64>, Vec<u64>) {
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let n = text.len()
+    let pos: u64 = 0
+    while pos < n {
+        let ls = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+        starts.push(ls)
+        ends.push(pos)
+    }
+    (starts, ends)
+}
+
+priv fn collect_file_candidates(
+    rel_path: str,
+    blob_oid: git.Oid,
+    text: str,
+    path_matches: bool,
+    mut state: SearchState,
+) {
+    if text.is_empty() {
+        return
+    }
+    let spans = index_line_spans(text)
+    let line_starts = spans.0
+    let line_ends = spans.1
+    let total_lines = line_starts.len()
+    if total_lines == 0 {
+        return
+    }
+
+    let raw_bytes = std.bytes.of_str(text)
+    let raw_intervals: Vec<LineInterval> = []
+    let ctx = state.limits.context_lines
+
+    for idx in 0..total_lines {
+        let bs = line_starts[idx]
+        let be = line_ends[idx]
+        let line_slice = raw_bytes.view_of()[bs..be]
+        if contains_any_ci(line_slice, state.terms_lower.view_of(), state.query_raw_lower.view_of()) {
+            let line_no = idx + 1
+            let win_start = std.num.max<u64>(1, search_saturating_sub(line_no, ctx))
+            let win_end = std.num.min<u64>(total_lines, search_saturating_add(line_no, ctx))
+            raw_intervals.push(LineInterval { start_line: win_start, end_line: win_end })
+        }
+    }
+
+    // Merge intervals *before* slicing so every excerpt is exact verbatim committed blob text.
+    let intervals: Vec<LineInterval> = if raw_intervals.is_empty() {
+        if path_matches {
+            [LineInterval {
+                start_line: 1,
+                end_line: std.num.min<u64>(PATH_ONLY_MAX_LINES, total_lines),
+            }]
+        } else {
+            []
+        }
+    } else {
+        merge_intervals(move raw_intervals, INTERVAL_MERGE_GAP_LINES)
+    }
+
+    if intervals.is_empty() {
+        return
+    }
+
+    let blob_hex = blob_oid.to_hex()
+    let file_cands: Vec<revctx.core.Candidate> = []
+    for iv in intervals {
+        let b_start = line_starts[iv.start_line - 1]
+        let b_end = line_ends[iv.end_line - 1]
+        let excerpt = text[b_start..b_end].clone()
+        let score = state.scorer.score(
+            state.query_trimmed,
+            state.query_terms.view_of(),
+            rel_path,
+            excerpt,
+        )
+        file_cands.push(revctx.core.Candidate {
+            path: rel_path.clone(),
+            blob_oid: blob_hex.clone(),
+            start_line: iv.start_line,
+            end_line: iv.end_line,
+            score,
+            excerpt: move excerpt,
+        })
+    }
+
+    file_cands.sort_by(cmp_cand_rank)
+    let take_n = std.num.min<u64>(file_cands.len(), MAX_CANDIDATES_PER_FILE)
+    for i in 0..take_n {
+        let cand = file_cands[i]
+        state.candidates.push(revctx.core.Candidate {
+            path: cand.path.clone(),
+            blob_oid: cand.blob_oid.clone(),
+            start_line: cand.start_line,
+            end_line: cand.end_line,
+            score: cand.score,
+            excerpt: cand.excerpt.clone(),
+        })
+    }
+    compact_candidates(mut state)
+}
+
+priv enum WalkOutcome {
+    Ok
+    RetryPackReload { fallback_err: GitStoreError }
+    Err { error: GitStoreError }
+}
+
+priv fn walk_tree(
+    mut s: GitSnapshotStore,
+    tree_oid: git.Oid,
+    prefix: str,
+    depth: u64,
+    mut state: SearchState,
+) -> WalkOutcome needs { std.sys.Fs } {
+    if state.scan_truncated {
+        return .Ok
+    }
+    if state.trees_read >= state.limits.max_trees_read {
+        state.scan_truncated = true
+        return .Ok
+    }
+    state.trees_read += 1
+
+    let tree: git.object.Tree = try {
+        s.store.read_tree(tree_oid)?
+    } catch {
+        git.Error.ObjectNotFound => {
+            return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+        },
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+            return .RetryPackReload { fallback_err: .IoError }
+        },
+        std.sys.IoError { .. } => return .Err { error: .IoError },
+        e => return .Err { error: map_git_error(e, false) },
+    }
+
+    let entries = tree.entries
+    entries.sort_by(cmp_tree_entry_name)
+
+    for entry in entries {
+        if state.scan_truncated {
+            return .Ok
+        }
+        if state.entries_visited >= state.limits.max_entries_visited {
+            state.scan_truncated = true
+            return .Ok
+        }
+        state.entries_visited += 1
+
+        if entry.name.is_empty() || entry.name == "." || entry.name == ".." {
+            state.files_skipped_policy += 1
+            continue
+        }
+
+        let rel_path = if prefix.is_empty() {
+            entry.name.clone()
+        } else {
+            "${prefix}/${entry.name}"
+        }
+
+        if entry.is_dir() {
+            if is_sensitive_dir_name(entry.name) {
+                state.files_skipped_policy += 1
+                continue
+            }
+            if depth >= state.limits.max_tree_depth {
+                state.scan_truncated = true
+                continue
+            }
+            match walk_tree(mut s, entry.oid, rel_path, depth + 1, mut state) {
+                .Ok => (),
+                other => return other,
+            }
+            continue
+        }
+
+        if entry.is_symlink() || entry.is_gitlink() || !entry.is_file() {
+            state.files_skipped_policy += 1
+            continue
+        }
+
+        let valid_path = try {
+            revctx.core.validate_and_filter_path(rel_path)?
+        } catch {
+            revctx.core.PolicyError.EmptyPath
+            | revctx.core.PolicyError.PathTooLong
+            | revctx.core.PolicyError.AbsolutePath
+            | revctx.core.PolicyError.InvalidPathSegment
+            | revctx.core.PolicyError.SensitivePath
+            | revctx.core.PolicyError.BinaryPath => {
+                state.files_skipped_policy += 1
+                continue
+            },
+            other => return .Err { error: .Policy { error: other } },
+        }
+
+        if state.files_scanned >= state.limits.max_files_scanned {
+            state.scan_truncated = true
+            return .Ok
+        }
+
+        let hdr: git.object.Header = try {
+            s.store.read_header(entry.oid)?
+        } catch {
+            git.Error.ObjectNotFound => {
+                return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+            },
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                return .RetryPackReload { fallback_err: .IoError }
+            },
+            std.sys.IoError { .. } => return .Err { error: .IoError },
+            e => return .Err { error: map_git_error(e, false) },
+        }
+        if hdr.size > s.max_blob_bytes {
+            state.files_skipped_policy += 1
+            continue
+        }
+        if hdr.size > state.limits.max_total_bytes_scanned - state.bytes_scanned {
+            state.scan_truncated = true
+            return .Ok
+        }
+
+        let bytes: Vec<u8> = try {
+            s.store.read_blob(entry.oid)?
+        } catch {
+            git.Error.ObjectNotFound => {
+                return .RetryPackReload { fallback_err: .ObjectError { kind: "object_not_found" } }
+            },
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => {
+                return .RetryPackReload { fallback_err: .IoError }
+            },
+            std.sys.IoError { .. } => return .Err { error: .IoError },
+            e => return .Err { error: map_git_error(e, false) },
+        }
+        state.files_scanned += 1
+        state.bytes_scanned += bytes.len()
+
+        // Fast-path binary & zero-term skip before allocating strings or splitting lines.
+        if has_leading_nul(bytes.view_of()) {
+            state.files_skipped_policy += 1
+            continue
+        }
+
+        let path_lower = to_lower_ascii_bytes(valid_path)
+        let path_matches = contains_any_ci(
+            path_lower.view_of(),
+            state.terms_lower.view_of(),
+            state.query_raw_lower.view_of(),
+        )
+        let body_matches = contains_any_ci(
+            bytes.view_of(),
+            state.terms_lower.view_of(),
+            state.query_raw_lower.view_of(),
+        )
+        if !path_matches && !body_matches {
+            continue
+        }
+
+        // Always enforce full UTF-8 and secret/canary policy on any matching blob.
+        let text: str = try {
+            revctx.core.check_blob_text_safety(bytes.view_of(), s.max_blob_bytes)?
+        } catch {
+            revctx.core.PolicyError.BlobTooLarge
+            | revctx.core.PolicyError.BinaryBlob
+            | revctx.core.PolicyError.SecretDetected => {
+                state.files_skipped_policy += 1
+                continue
+            },
+            other => return .Err { error: .Policy { error: other } },
+        }
+
+        collect_file_candidates(valid_path, entry.oid, text, path_matches, mut state)
+    }
+    .Ok
+}
+
+priv fn make_search_state(
+    query_trimmed: str,
+    query_raw_lower: Vec<u8>,
+    query_terms: Vec<str>,
+    terms_lower: Vec<Vec<u8>>,
+    limits: ScanLimits,
+) -> SearchState {
+    SearchState {
+        query_trimmed: query_trimmed.clone(),
+        query_raw_lower: query_raw_lower.clone(),
+        query_terms: query_terms.clone(),
+        terms_lower: terms_lower.clone(),
+        limits,
+        scorer: revctx.core.WindowScorer.new(),
+        candidates: [],
+        files_scanned: 0,
+        files_skipped_policy: 0,
+        bytes_scanned: 0,
+        entries_visited: 0,
+        trees_read: 0,
+        scan_truncated: false,
+    }
+}
+
+/// Searches committed objects at `revision` for `query` and returns deterministically ranked,
+/// byte-budgeted snippets with exact commit/blob OIDs.
+/// Never reads from the worktree, never falls back to `HEAD`, and never shells out.
+pub fn GitSnapshotStore.search_pinned_context(
+    mut s: GitSnapshotStore,
+    revision: str,
+    query: str,
+    max_bytes: u64,
+    max_results: u64,
+    limits: ScanLimits,
+) -> PinnedSearchResult needs { std.sys.Fs } fails { GitStoreError } {
+    let rev: str = try {
+        revctx.core.validate_revision_spec(revision)?
+    } catch {
+        error => fail .Policy { error },
+    }
+    let query_trimmed = validate_query(query)?
+    let pair = resolve_commit_with_retry(mut s, rev)?
+    let commit_oid = pair.0
+    let tree_oid = pair.1
+
+    let query_terms = revctx.core.tokenize_query(query_trimmed)
+    if query_terms.is_empty() {
+        return PinnedSearchResult {
+            resolved_oid: commit_oid.to_hex(),
+            query_terms: [],
+            items: [],
+            used_bytes: 0,
+            max_bytes,
+            total_candidates: 0,
+            files_scanned: 0,
+            files_skipped_policy: 0,
+            truncated: false,
+            source: "committed_snapshot_only",
+            worktree_status: "unknown",
+            hint: "empty_query",
+        }
+    }
+
+    let terms_lower: Vec<Vec<u8>> = []
+    for t in query_terms {
+        terms_lower.push(to_lower_ascii_bytes(t))
+    }
+    let query_raw_lower = if query_trimmed.len() <= 64 {
+        to_lower_ascii_bytes(query_trimmed)
+    } else {
+        []
+    }
+
+    let state = make_search_state(
+        query_trimmed,
+        query_raw_lower,
+        query_terms,
+        terms_lower,
+        limits,
+    )
+
+    let first_walk = walk_tree(mut s, tree_oid, "", 0, mut state)
+    match first_walk {
+        .Ok => (),
+        .Err { error } => fail error,
+        .RetryPackReload { fallback_err } => {
+            let reloaded: Result<(), GitStoreError> = try {
+                reload_object_store(mut s)?
+                .Ok(())
+            } catch {
+                err => .Err(err),
+            }
+            match reloaded {
+                .Ok(_) => {
+                    // Restart traversal cleanly from the already-resolved immutable `commit_oid`.
+                    let retry_commit = try {
+                        s.store.read_commit(commit_oid)?
+                    } catch {
+                        std.sys.IoError { .. } => fail .IoError,
+                        e => fail map_git_error(e, false),
+                    }
+                    state = make_search_state(
+                        query_trimmed,
+                        query_raw_lower,
+                        query_terms,
+                        terms_lower,
+                        limits,
+                    )
+                    match walk_tree(mut s, retry_commit.tree, "", 0, mut state) {
+                        .Ok => (),
+                        .Err { error } => fail error,
+                        .RetryPackReload { fallback_err: second_err } => fail second_err,
+                    }
+                },
+                .Err(_) => fail fallback_err,
+            }
+        },
+    }
+
+    let packed = revctx.core.rank_and_pack(move state.candidates, max_bytes, max_results)
+    let hint = if !state.scan_truncated {
+        packed.hint
+    } else if packed.hint == "no_matches" {
+        "scan_truncated_no_matches"
+    } else if packed.hint == "complete" {
+        "truncated_scan_limit"
+    } else {
+        packed.hint
+    }
+
+    PinnedSearchResult {
+        resolved_oid: commit_oid.to_hex(),
+        query_terms,
+        items: packed.items,
+        used_bytes: packed.used_bytes,
+        max_bytes: packed.max_bytes,
+        total_candidates: packed.total_candidates,
+        files_scanned: state.files_scanned,
+        files_skipped_policy: state.files_skipped_policy,
+        truncated: packed.truncated || state.scan_truncated,
+        source: "committed_snapshot_only",
+        worktree_status: "unknown",
+        hint,
+    }
+}

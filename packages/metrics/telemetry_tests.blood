@@ -1,0 +1,159 @@
+/// Unit tests for allowlisted JSONL telemetry encoding in `revctx.metrics`.
+namespace revctx.metrics
+
+priv fn collect_keys(json_line: str) -> Vec<str> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(json_line)
+    let keys: Vec<str> = []
+    loop {
+        let .Some(field) = cur.next_field()? else { break }
+        keys.push(field.key_str()?)
+    }
+    keys
+}
+
+test "make_span produces valid W3C traceparent and replaces zero IDs" {
+    let zero_sampled = make_span(0, 0, 0, true)
+    let tp_zero = zero_sampled.to_traceparent()
+    assert tp_zero == "00-00000000000000000000000000000001-0000000000000001-01"
+    let .Some(parsed_zero) = std.log.SpanContext.parse_traceparent(tp_zero) else {
+        assert false
+        return
+    }
+    assert parsed_zero.is_sampled()
+
+    let zero_unsampled = make_span(0, 0, 0, false)
+    let tp_unsampled = zero_unsampled.to_traceparent()
+    assert tp_unsampled == "00-00000000000000000000000000000001-0000000000000001-00"
+    let .Some(parsed_u) = std.log.SpanContext.parse_traceparent(tp_unsampled) else {
+        assert false
+        return
+    }
+    assert !parsed_u.is_sampled()
+
+    let custom = make_span(0x0123456789abcdef, 0xfedcba9876543210, 0x0011223344556677, true)
+    let tp_custom = custom.to_traceparent()
+    assert tp_custom == "00-0123456789abcdeffedcba9876543210-0011223344556677-01"
+    assert std.log.SpanContext.parse_traceparent(tp_custom) is .Some(_)
+}
+
+test "encode_event_jsonl emits exact 12 allowlisted keys deterministically" {
+    let span = make_span(1, 2, 3, true)
+    let ev = TelemetryEvent {
+        span,
+        request_id: "req-42_ok",
+        tool: .ReadPinnedExcerpt,
+        status: .Ok,
+        latency_ms: 17,
+        bytes_out: 512,
+        candidates: 1,
+        results: 1,
+        truncated: false,
+        cache_hit: true,
+        error_kind: "",
+    }
+    let line1 = encode_event_jsonl(ev)
+    let line2 = encode_event_jsonl(ev)
+    assert line1 == line2
+    assert !line1.contains("\n")
+    assert !line1.contains("\r")
+
+    let parsed = std.json.Value.parse(line1)?
+    assert parsed.is_object()
+    let expected_keys: Vec<str> = [
+        "schema_version",
+        "traceparent",
+        "request_id",
+        "tool",
+        "status",
+        "latency_ms",
+        "bytes_out",
+        "candidates",
+        "results",
+        "truncated",
+        "cache_hit",
+        "error_kind",
+    ]
+    let got_keys = collect_keys(line1)?
+    assert got_keys.len() == 12
+    for i in 0..expected_keys.len() {
+        assert got_keys[i] == expected_keys[i]
+    }
+
+    assert parsed.get_view("schema_version") is .Some(v) && v.as_str() == .Some("revctx.telemetry.v1")
+    assert parsed.get_view("traceparent") is .Some(v)
+        && v.as_str() == .Some("00-00000000000000010000000000000002-0000000000000003-01")
+    assert parsed.get_view("request_id") is .Some(v) && v.as_str() == .Some("req-42_ok")
+    assert parsed.get_view("tool") is .Some(v) && v.as_str() == .Some("read_pinned_excerpt")
+    assert parsed.get_view("status") is .Some(v) && v.as_str() == .Some("ok")
+    assert parsed.get_view("latency_ms") is .Some(v) && v.as_u64() == .Some(17)
+    assert parsed.get_view("bytes_out") is .Some(v) && v.as_u64() == .Some(512)
+    assert parsed.get_view("candidates") is .Some(v) && v.as_u64() == .Some(1)
+    assert parsed.get_view("results") is .Some(v) && v.as_u64() == .Some(1)
+    assert parsed.get_view("truncated") is .Some(v) && v.as_bool() == .Some(false)
+    assert parsed.get_view("cache_hit") is .Some(v) && v.as_bool() == .Some(true)
+    assert parsed.get_view("error_kind") is .Some(v) && v.as_str() == .Some("")
+}
+
+test "encode_event_jsonl sanitizes request_id and error_kind and caps at 64 chars" {
+    let span = make_span(10, 20, 30, true)
+    let ev = TelemetryEvent {
+        span,
+        request_id: "req\"1\r\n /src/pricing.ts?x=1",
+        tool: .SearchPinnedContext,
+        status: .Error,
+        latency_ms: 99,
+        bytes_out: 0,
+        candidates: 4,
+        results: 0,
+        truncated: true,
+        cache_hit: false,
+        error_kind: "path_not_found: \"/tmp/repo\"\n\t!@#$%^&*()+=[]{};',.<>?",
+    }
+    let line = encode_event_jsonl(ev)
+    assert !line.contains("\n")
+    assert !line.contains("\r")
+    assert !line.contains("/src/pricing.ts")
+    assert !line.contains("/tmp/repo")
+
+    let decoded = std.json.decode<WireTelemetryEvent>(line)?
+    assert decoded.tool == "search_pinned_context"
+    assert decoded.status == "error"
+    assert decoded.request_id == "req1srcpricingtsx1"
+    assert decoded.error_kind == "path_not_foundtmprepo"
+    assert decoded.truncated
+    assert !decoded.cache_hit
+
+    let long_raw = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-EXTRA_TAIL_123456789"
+    let capped = sanitize_label(long_raw)
+    assert capped.len() == 64
+    assert capped == "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_-"
+}
+
+test "enum wire encodings cover all variants" {
+    assert ToolName.ReadPinnedExcerpt.to_wire() == "read_pinned_excerpt"
+    assert ToolName.SearchPinnedContext.to_wire() == "search_pinned_context"
+    assert ToolName.Unknown.to_wire() == "unknown"
+    assert EventStatus.Ok.to_wire() == "ok"
+    assert EventStatus.Error.to_wire() == "error"
+    assert EventStatus.Cancelled.to_wire() == "cancelled"
+
+    let span = make_span(0, 7, 9, false)
+    let ev = TelemetryEvent {
+        span,
+        request_id: "c-1",
+        tool: .Unknown,
+        status: .Cancelled,
+        latency_ms: 0,
+        bytes_out: 0,
+        candidates: 0,
+        results: 0,
+        truncated: false,
+        cache_hit: false,
+        error_kind: "cancelled",
+    }
+    let decoded = std.json.decode<WireTelemetryEvent>(encode_event_jsonl(ev))?
+    assert decoded.tool == "unknown"
+    assert decoded.status == "cancelled"
+    assert decoded.error_kind == "cancelled"
+    assert decoded.traceparent == "00-00000000000000000000000000000007-0000000000000009-00"
+}

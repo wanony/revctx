@@ -1,0 +1,7 @@
+/// Pure deterministic policy filtering, excerpt extraction, snapshot routing, and ranking core.
+Package {
+    name: "revctx.core"
+    caps: []
+    deps: [Dep { name: "fuzzy", source: .Blood }]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}
