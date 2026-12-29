@@ -45,6 +45,10 @@ Captured live from the compiled `revctx` binary against an ephemeral two-commit 
 
 ![Real MCP pinned excerpt demo](docs/screenshots/mcp_pinned_excerpt_demo.png)
 
+### Companion Integrated Demo (`revctx` × `Agent Chaos Lab`)
+
+An offline, MIT-licensed companion repository — [wanony/agent-chaos-revctx-demo](https://github.com/wanony/agent-chaos-revctx-demo) (commit `44b4951`, [v0.1.0-demo release](https://github.com/wanony/agent-chaos-revctx-demo/releases/tag/v0.1.0-demo), [23s walkthrough MP4](https://github.com/wanony/agent-chaos-revctx-demo/releases/download/v0.1.0-demo/revctx-agent-chaos-lab-demo-walkthrough.mp4)) — exercises this published `revctx` server alongside `wanony/agent-chaos-lab` on a synthetic Python repository. **Real executions vs. scripted fixture:** `revctx` stdio MCP queries (`search_pinned_context`, `read_pinned_excerpt`), `unittest` runs via `run-junit`, and `chaos.gate` evaluations execute live (confirming pinned OID/blob isolation across dirty edits and fail-closed `repo_root_mismatch` on a linked worktree); the secondary `scripted-review` (`scripted-fixture`) receipt is a scripted synthetic fixture and does not represent independent human or agent code review.
+
 ## Pre-Registered Benchmark Pilot (`revctx` vs `git grep`)
 
 [bench/tasks.json](bench/tasks.json) froze **20 historical commit retrieval tasks** (8 `dev` / 12 `holdout`) across two pinned public OSS clones **before** running or tuning retrieval:
